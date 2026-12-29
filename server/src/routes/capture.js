@@ -8,6 +8,7 @@ import { config } from '../config.js';
 import { createRateLimiter, detectImageType, saveValidatedDataUrl } from '../security.js';
 import { buildCaptureSessionUrls } from '../network.js';
 import { analyzeGarmentPhotoWithGemini } from '../services/aiProviders.js';
+import { isCloudinaryConfigured, uploadDataUrlToCloudinary } from '../services/cloudinary.js';
 import {
   DEFAULT_STYLE,
   FABRIC_OPTIONS,
@@ -336,7 +337,7 @@ const uploadSchema = z.object({
   noIron: z.boolean().optional(),
 });
 
-capturePublicRoutes.post('/:token/upload', publicUploadLimiter, (req, res) => {
+capturePublicRoutes.post('/:token/upload', publicUploadLimiter, async (req, res) => {
   const db = getDb();
   const check = lookupCaptureSessionByToken(req.params.token, db);
   if (!check.ok) {
@@ -351,8 +352,17 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, (req, res) => {
   const d = parsed.data;
 
   let storedUrl = null;
+  let imagePublicId = null;
   try {
-    storedUrl = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
+    if (isCloudinaryConfigured()) {
+      const uploaded = await uploadDataUrlToCloudinary(d.imageDataUrl, {
+        folder: `my-wardrobe/${row.profile_id}`,
+      });
+      storedUrl = uploaded.secureUrl;
+      imagePublicId = uploaded.publicId;
+    } else {
+      storedUrl = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
+    }
   } catch (err) {
     return res.status(400).json({ error: err.message });
   }
@@ -392,8 +402,8 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, (req, res) => {
     `INSERT INTO garments (
       id, profile_id, name, category, sub_category, color, secondary_color, brand,
       style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, '["All season"]', ?, 2, 0, ?, ?, 'clean', ?, 0, 'Added via phone camera.', '', ?)`
+      image_path, image_public_id, wear_count, notes, source_url, created_at
+    ) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, '["All season"]', ?, 2, 0, ?, ?, 'clean', ?, ?, 0, 'Added via phone camera.', '', ?)`
   ).run(
     gid,
     row.profile_id,
@@ -406,6 +416,7 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, (req, res) => {
     finalFabric ?? null,
     finalNoIron ? 1 : 0,
     storedUrl,
+    imagePublicId,
     now
   );
 

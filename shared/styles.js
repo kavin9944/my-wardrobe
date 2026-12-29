@@ -362,6 +362,11 @@ export function getWeekdayNameForDate(dateOrStr = new Date()) {
   return ['sunday', 'monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday'][dow] || '';
 }
 
+export function isSundayHoliday(dateOrStr = new Date()) {
+  const dow = dateOrStr instanceof Date ? dateOrStr.getDay() : getDayOfWeekFromDateStr(dateOrStr);
+  return dow === 0;
+}
+
 export function getTshirtAssignedDay(garment) {
   if (!garment || String(garment.category || '').toLowerCase() !== 'tshirt') return '';
   const sub = String(garment.subCategory || '').toLowerCase().trim();

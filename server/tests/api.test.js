@@ -1096,14 +1096,17 @@ test('AI model sanitizer & Calendar plan API: auto-fill, shuffle, lock/unlock, n
 
   const fill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7 });
   assert.equal(fill.status, 200);
-  assert.equal(fill.data.filledCount, 7);
+  // Sunday (2027-01-03) is a holiday and skipped during auto-fill -> 6 working days planned
+  assert.equal(fill.data.filledCount, 6);
   const byDate = new Map(fill.data.days.map((d) => [d.date, d]));
   assert.equal(byDate.get('2026-12-28').styleLabel, 'Formal');
   assert.equal(byDate.get('2026-12-31').pant.fabric, 'Jean');
   assert.equal(byDate.get('2027-01-01').top.name, 'Midnight Blue Polo T-Shirt');
   assert.equal(byDate.get('2027-01-02').top.name, 'Burgundy Polo T-Shirt');
+  assert.equal(byDate.get('2027-01-03').isHoliday, true);
+  assert.equal(byDate.get('2027-01-03').styleLabel, 'Holiday');
 
-  // Lock in Thursday, confirm re-running auto-fill preserves locked day
+  // Lock in Thursday, confirm re-running auto-fill preserves locked day (5 remaining working days)
   const lockRes = await req('POST', `/api/profiles/${pid}/calendar/plan/2026-12-31/save`, { locked: true });
   assert.equal(lockRes.status, 200);
   assert.equal(lockRes.data.day.status, 'saved');
@@ -1111,7 +1114,7 @@ test('AI model sanitizer & Calendar plan API: auto-fill, shuffle, lock/unlock, n
 
   const refill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7, overwriteSaved: false });
   assert.equal(refill.status, 200);
-  assert.equal(refill.data.filledCount, 6);
+  assert.equal(refill.data.filledCount, 5);
   assert.deepEqual(refill.data.days.find((d) => d.date === '2026-12-31').garmentIds, lockedIds);
 
   // Shuffle single date

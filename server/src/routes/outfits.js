@@ -8,7 +8,7 @@ import { generateOutfits, learnFromFeedback } from '../services/stylistEngine.js
 import { pickTomorrowPair } from '../services/tomorrowPicker.js';
 import { pickContrastOutfitWithGemini, planCalendarWithGemini } from '../services/aiProviders.js';
 import { decryptSecret } from '../crypto.js';
-import { filterPantsForDayRule, filterTopsForDayRule, getDefaultStyleAndFormality, getLocalDateStr, getWeekdayNameForDate, isCasualOutfitDay, isFormalShoe, isJeanFabric } from '../../../shared/styles.js';
+import { filterPantsForDayRule, filterTopsForDayRule, getDefaultStyleAndFormality, getLocalDateStr, getWeekdayNameForDate, isCasualOutfitDay, isFormalShoe, isJeanFabric, isSundayHoliday } from '../../../shared/styles.js';
 
 const router = Router();
 router.use(requireAuth);
@@ -351,6 +351,7 @@ function formatCalendarDayEntry(dateStr, row, byId, todayStr) {
   const ordered = [top, pant, shoe].filter(Boolean);
   const isCasual = isCasualOutfitDay(dateStr) || top?.category === 'tshirt' || isJeanFabric(pant?.fabric);
 
+  const isHoliday = isSundayHoliday(dateStr);
   return {
     date: dateStr,
     dayNum: dt.getDate(),
@@ -360,9 +361,14 @@ function formatCalendarDayEntry(dateStr, row, byId, todayStr) {
     shortWeekday,
     isToday: dateStr === todayStr,
     isPast: dateStr < todayStr,
-    isCasualDay: isCasualOutfitDay(dateStr),
-    styleLabel: ordered.length > 0 ? (isCasual ? 'Casual' : 'Formal') : (isCasualOutfitDay(dateStr) ? 'Casual' : 'Formal'),
-    status: row && ordered.length > 0 ? row.status : 'empty', // empty | suggested | saved | worn
+    isHoliday,
+    isCasualDay: !isHoliday && isCasualOutfitDay(dateStr),
+    styleLabel: isHoliday
+      ? 'Holiday'
+      : ordered.length > 0
+        ? (isCasual ? 'Casual' : 'Formal')
+        : (isCasualOutfitDay(dateStr) ? 'Casual' : 'Formal'),
+    status: isHoliday ? 'holiday' : (row && ordered.length > 0 ? row.status : 'empty'), // holiday | empty | suggested | saved | worn
     top,
     pant,
     shoe,
@@ -444,8 +450,9 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
     .all(req.profileRow.id, addDaysToDateStr(start, -1), addDaysToDateStr(end, 1));
   const rowByDate = new Map(existingRows.map((r) => [r.outfit_date, r]));
 
-  // Only fill unlocked upcoming days (or overwrite when requested)
+  // Skip Sunday holidays and only fill unlocked upcoming days (or overwrite when requested)
   const targetDates = dates.filter((dateStr) => {
+    if (isSundayHoliday(dateStr)) return false;
     const row = rowByDate.get(dateStr);
     if (!row) return true;
     if (row.status === 'worn') return false;

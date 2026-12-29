@@ -211,6 +211,9 @@ export function initSchema(db) {
   if (!garmentCols.has('no_iron')) {
     db.exec('ALTER TABLE garments ADD COLUMN no_iron INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!garmentCols.has('image_public_id')) {
+    db.exec('ALTER TABLE garments ADD COLUMN image_public_id TEXT;');
+  }
 }
 
 export function safeJsonParse(str, fallback) {
@@ -291,6 +294,7 @@ export function formatGarment(row) {
     noIron: Boolean(row.no_iron),
     status: row.status,
     imagePath: row.image_path || null,
+    imagePublicId: row.image_public_id || null,
     wearCount: row.wear_count,
     lastWornAt: row.last_worn_at || null,
     notes: row.notes || '',

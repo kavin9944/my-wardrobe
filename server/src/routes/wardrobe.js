@@ -10,6 +10,7 @@ import { decryptSecret } from '../crypto.js';
 import { config } from '../config.js';
 import { fetchGarmentFromUrl } from '../services/imageMeta.js';
 import { analyzeGarmentPhotoWithGemini } from '../services/aiProviders.js';
+import { deleteFromCloudinary, isCloudinaryConfigured, uploadDataUrlToCloudinary } from '../services/cloudinary.js';
 import {
   DEFAULT_STYLE,
   FABRIC_OPTIONS,
@@ -116,20 +117,32 @@ router.get('/:id/garments', requireOwnedProfile, (req, res) => {
   return res.json({ garments: items, total: rows.length });
 });
 
-router.post('/:id/garments', requireOwnedProfile, (req, res) => {
+router.post('/:id/garments', requireOwnedProfile, async (req, res) => {
   const parsed = garmentCreateSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid garment details.' });
   }
   const d = parsed.data;
   let storedImage = null;
+  let imagePublicId = null;
   if (d.imageDataUrl) {
     try {
-      storedImage = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
+      if (isCloudinaryConfigured()) {
+        const uploaded = await uploadDataUrlToCloudinary(d.imageDataUrl, {
+          folder: `my-wardrobe/${req.profileRow.id}`,
+        });
+        storedImage = uploaded.secureUrl;
+        imagePublicId = uploaded.publicId;
+      } else {
+        storedImage = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
+      }
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
-  } else if (d.imagePath && (d.imagePath.startsWith('/uploads/') || d.imagePath.startsWith('/images/'))) {
+  } else if (
+    d.imagePath &&
+    (d.imagePath.startsWith('/uploads/') || d.imagePath.startsWith('/images/') || d.imagePath.startsWith('https://res.cloudinary.com/'))
+  ) {
     storedImage = d.imagePath;
   }
 
@@ -153,8 +166,8 @@ router.post('/:id/garments', requireOwnedProfile, (req, res) => {
     `INSERT INTO garments (
       id, profile_id, name, category, sub_category, color, secondary_color, brand,
       style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)`
+      image_path, image_public_id, wear_count, notes, source_url, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)`
   ).run(
     id,
     req.profileRow.id,
@@ -173,6 +186,7 @@ router.post('/:id/garments', requireOwnedProfile, (req, res) => {
     finalNoIron ? 1 : 0,
     d.status,
     storedImage,
+    imagePublicId,
     d.notes,
     now
   );
@@ -328,7 +342,7 @@ router.post('/:id/garments/from-url', requireOwnedProfile, async (req, res) => {
   }
 });
 
-router.patch('/:id/garments/:gid', requireOwnedProfile, (req, res) => {
+router.patch('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   const parsed = garmentPatchSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid garment update.' });
@@ -341,15 +355,33 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, (req, res) => {
 
   const d = parsed.data;
   let nextImagePath = row.image_path;
+  let nextImagePublicId = row.image_public_id || null;
   let newUploadedPath = null;
+  let replacedOldCloudinaryId = null;
   if (d.imageDataUrl) {
     try {
-      newUploadedPath = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
-      nextImagePath = newUploadedPath;
+      if (isCloudinaryConfigured()) {
+        const uploaded = await uploadDataUrlToCloudinary(d.imageDataUrl, {
+          folder: `my-wardrobe/${req.profileRow.id}`,
+        });
+        nextImagePath = uploaded.secureUrl;
+        nextImagePublicId = uploaded.publicId;
+        newUploadedPath = uploaded.secureUrl;
+        if (row.image_public_id && row.image_public_id !== uploaded.publicId) {
+          replacedOldCloudinaryId = row.image_public_id;
+        }
+      } else {
+        newUploadedPath = saveValidatedDataUrl(d.imageDataUrl, config.uploadsDir, config.maxUploadBytes).publicUrl;
+        nextImagePath = newUploadedPath;
+        nextImagePublicId = null;
+      }
     } catch (err) {
       return res.status(400).json({ error: err.message });
     }
-  } else if (d.imagePath && (d.imagePath.startsWith('/uploads/') || d.imagePath.startsWith('/images/'))) {
+  } else if (
+    d.imagePath &&
+    (d.imagePath.startsWith('/uploads/') || d.imagePath.startsWith('/images/') || d.imagePath.startsWith('https://res.cloudinary.com/'))
+  ) {
     nextImagePath = d.imagePath;
   }
 
@@ -374,7 +406,7 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, (req, res) => {
     `UPDATE garments SET
       name = ?, category = ?, sub_category = ?, color = ?, secondary_color = ?, brand = ?,
       style_tags_json = ?, seasons_json = ?, formality = ?, warmth = ?, rain_safe = ?,
-      fabric = ?, no_iron = ?, status = ?, notes = ?, image_path = ?
+      fabric = ?, no_iron = ?, status = ?, notes = ?, image_path = ?, image_public_id = ?
      WHERE id = ? AND profile_id = ?`
   ).run(
     d.name ?? row.name,
@@ -393,23 +425,32 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, (req, res) => {
     d.status ?? row.status,
     d.notes ?? row.notes,
     nextImagePath,
+    nextImagePublicId,
     row.id,
     req.profileRow.id
   );
-  if (newUploadedPath && row.image_path && row.image_path !== newUploadedPath) {
+  if (newUploadedPath && row.image_path && row.image_path !== newUploadedPath && row.image_path.startsWith('/uploads/')) {
     safeDeleteUpload(row.image_path, config.uploadsDir);
+  }
+  if (replacedOldCloudinaryId) {
+    await deleteFromCloudinary(replacedOldCloudinaryId);
   }
   const updated = db.prepare('SELECT * FROM garments WHERE id = ?').get(row.id);
   return res.json({ garment: formatGarment(updated) });
 });
 
-router.delete('/:id/garments/:gid', requireOwnedProfile, (req, res) => {
+router.delete('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   const db = getDb();
   const row = db
     .prepare('SELECT * FROM garments WHERE id = ? AND profile_id = ?')
     .get(req.params.gid, req.profileRow.id);
   if (!row) return res.status(404).json({ error: 'Piece not found.' });
-  safeDeleteUpload(row.image_path, config.uploadsDir);
+  if (row.image_public_id) {
+    await deleteFromCloudinary(row.image_public_id);
+  }
+  if (row.image_path && row.image_path.startsWith('/uploads/')) {
+    safeDeleteUpload(row.image_path, config.uploadsDir);
+  }
   db.prepare('DELETE FROM garments WHERE id = ? AND profile_id = ?').run(row.id, req.profileRow.id);
   return res.json({ ok: true });
 });
