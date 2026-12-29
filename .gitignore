@@ -1,0 +1,17 @@
+node_modules/
+web/dist/
+server/data/*
+!server/data/.gitkeep
+server/data/*.sqlite*
+server/data/.local_secret
+server/uploads/*
+!server/uploads/.gitkeep
+.env
+.env.*
+!.env.example
+.taste-skill/
+shots/
+*.log
+*.tmp
+.DS_Store
+Thumbs.db

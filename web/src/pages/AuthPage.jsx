@@ -1,0 +1,165 @@
+import React, { useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { api } from '../lib/api.js';
+import { CompanionPair } from '../components/MascotAvatars.jsx';
+
+export function AuthPage({ onAuthSuccess, onToast }) {
+  const navigate = useNavigate();
+  const [mode, setMode] = useState('login'); // 'login' | 'register'
+  const [name, setName] = useState('');
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const handleSubmit = async (e) => {
+    e.preventDefault();
+    setError('');
+    setBusy(true);
+    try {
+      const res = mode === 'login'
+        ? await api.login({ email, password })
+        : await api.register({ email, password, name: name.trim() || undefined });
+      await onAuthSuccess(res);
+      if (mode === 'register') {
+        navigate('/onboarding');
+      } else {
+        navigate('/profiles');
+      }
+    } catch (err) {
+      setError(err.message || 'Authentication failed.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDemo = async () => {
+    setError('');
+    setBusy(true);
+    try {
+      const res = await api.demo();
+      await onAuthSuccess(res);
+      onToast?.('Loaded demo household');
+      navigate('/app');
+    } catch (err) {
+      setError(err.message || 'Could not load demo workspace.');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen bg-[#eeecea] text-[#1b2e44] flex flex-col">
+      <header className="w-full max-w-[1040px] mx-auto px-6 md:px-10 pt-6 pb-2 flex items-center justify-between">
+        <Link to="/" className="font-display text-[26px] leading-none text-[#1b2e44]">
+          My Wardrobe
+        </Link>
+        <Link to="/" className="ed-link text-[14px]">Back to overview</Link>
+      </header>
+
+      <main className="flex-1 w-full max-w-[960px] mx-auto px-6 md:px-10 py-10 grid grid-cols-1 md:grid-cols-12 gap-12 items-start">
+        <section className="md:col-span-6">
+          <h1 className="font-display text-[52px] md:text-[60px] leading-[1.02] text-[#1b2e44] mb-3">
+            {mode === 'login' ? 'Sign in to My Wardrobe' : 'Create your household'}
+          </h1>
+          <p className="text-[15px] text-[#4f5d6d] mb-6 max-w-[44ch]">
+            Keep your closet, sizes, saved memories, and daily outfits synced privately in one workspace.
+          </p>
+
+          <div className="flex gap-2 mb-6" role="tablist" aria-label="Account mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'login'}
+              className="ed-chip"
+              data-active={mode === 'login'}
+              onClick={() => { setMode('login'); setError(''); }}
+            >
+              Sign in
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'register'}
+              className="ed-chip"
+              data-active={mode === 'register'}
+              onClick={() => { setMode('register'); setError(''); }}
+            >
+              Create account
+            </button>
+          </div>
+
+          <form onSubmit={handleSubmit} className="space-y-4 max-w-[380px]">
+            {mode === 'register' && (
+              <div>
+                <label htmlFor="auth-name" className="block text-[13px] text-[#4f5d6d] mb-1">Your name</label>
+                <input
+                  id="auth-name"
+                  type="text"
+                  className="ed-input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder="Aarav"
+                  autoComplete="name"
+                />
+              </div>
+            )}
+
+            <div>
+              <label htmlFor="auth-email" className="block text-[13px] text-[#4f5d6d] mb-1">Email</label>
+              <input
+                id="auth-email"
+                type="email"
+                className="ed-input"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                placeholder="you@domain.com"
+                autoComplete="email"
+                required
+              />
+            </div>
+
+            <div>
+              <label htmlFor="auth-pass" className="block text-[13px] text-[#4f5d6d] mb-1">Password</label>
+              <input
+                id="auth-pass"
+                type="password"
+                className="ed-input"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                placeholder={mode === 'register' ? 'At least 8 characters' : 'Your password'}
+                autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
+                minLength={mode === 'register' ? 8 : 1}
+                required
+              />
+            </div>
+
+            {error && <p className="text-[13px] text-[#8f2d26]" role="alert">{error}</p>}
+
+            <button type="submit" className="btn-primary w-full" disabled={busy}>
+              {busy ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account'}
+            </button>
+          </form>
+
+          <div className="mt-8 pt-6 border-t border-[#1b2e44]/12 max-w-[380px]">
+            <p className="text-[13px] text-[#4f5d6d] mb-3">
+              Want to explore immediately with two seeded profiles and 17 wardrobe pieces?
+            </p>
+            <button type="button" className="btn-secondary w-full" onClick={handleDemo} disabled={busy}>
+              Open demo workspace
+            </button>
+          </div>
+        </section>
+
+        <aside className="md:col-span-6 flex flex-col items-center justify-center pt-6 md:pt-16">
+          <div className="w-full max-w-[380px] border border-[#1b2e44]/12 bg-[#f4f2ee] p-8 text-center">
+            <CompanionPair pose="wave" size={96} speechLeft="Hey welcome!" />
+            <p className="mt-5 text-[14px] text-[#4f5d6d]">
+              Passwords are salted and hashed with scrypt. Sessions run over HttpOnly cookies. Bring your own AI key or use the built-in stylist engine free.
+            </p>
+          </div>
+        </aside>
+      </main>
+    </div>
+  );
+}

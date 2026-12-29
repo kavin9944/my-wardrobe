@@ -1,0 +1,146 @@
+import path from 'node:path';
+import fs from 'node:fs';
+import express from 'express';
+import cors from 'cors';
+import helmet from 'helmet';
+import cookieParser from 'cookie-parser';
+import { config } from './config.js';
+import { getDb } from './db.js';
+import { ensureDemoAccount, ensureDemoComfortSeed, ensureDemoFormalSeed } from './seed.js';
+import authRoutes from './routes/auth.js';
+import profileRoutes from './routes/profiles.js';
+import wardrobeRoutes from './routes/wardrobe.js';
+import outfitRoutes from './routes/outfits.js';
+import stylistRoutes from './routes/stylist.js';
+import integrationRoutes from './routes/integrations.js';
+import exportRoutes from './routes/export.js';
+import { captureSessionRoutes, capturePublicRoutes } from './routes/capture.js';
+import { getLanAddresses } from './network.js';
+
+export function createApp() {
+  const app = express();
+  app.set('trust proxy', 1);
+
+  app.use(
+    helmet({
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+      crossOriginOpenerPolicy: config.cookieSecure ? { policy: 'same-origin' } : false,
+      contentSecurityPolicy: false,
+    })
+  );
+  app.use(
+    cors((req, cb) => {
+      const origin = req.headers.origin;
+      if (!origin) return cb(null, { origin: true, credentials: true });
+
+      const allowed = new Set([
+        config.clientOrigin,
+        `http://localhost:${config.port}`,
+        `http://127.0.0.1:${config.port}`,
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+      ]);
+      const forwardedProto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+      const host = String(req.headers.host || '').trim();
+      const sameOriginHttp = host ? `http://${host}` : '';
+      const sameOriginHttps = host ? `https://${host}` : '';
+      const sameOriginForwarded = host && forwardedProto ? `${forwardedProto}://${host}` : '';
+
+      if (
+        allowed.has(origin) ||
+        origin === sameOriginHttp ||
+        origin === sameOriginHttps ||
+        (sameOriginForwarded && origin === sameOriginForwarded)
+      ) {
+        return cb(null, { origin: true, credentials: true });
+      }
+      return cb(null, { origin: false });
+    })
+  );
+  app.use(cookieParser());
+  app.use(express.json({ limit: '12mb' }));
+
+  // Health check
+  app.get('/api/health', (_req, res) => {
+    res.json({ status: 'ok', service: 'dayrack-api', timestamp: new Date().toISOString() });
+  });
+
+  // Safe uploaded assets serving
+  app.use(
+    '/uploads',
+    express.static(config.uploadsDir, {
+      fallthrough: false,
+      setHeaders: (res) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'public, max-age=86400');
+      },
+    })
+  );
+
+  // REST API routes
+  app.use('/api/auth', authRoutes);
+  app.use('/api/profiles', profileRoutes);
+  app.use('/api/profiles', wardrobeRoutes);
+  app.use('/api/profiles', outfitRoutes);
+  app.use('/api/profiles', stylistRoutes);
+  app.use('/api/profiles', integrationRoutes);
+  app.use('/api/profiles', exportRoutes);
+  app.use('/api/capture-sessions', captureSessionRoutes);
+  app.use('/api/capture', capturePublicRoutes);
+
+  // 404 for unknown API paths
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
+  });
+
+  // Serve built React frontend in production if present
+  if (fs.existsSync(config.webDistDir)) {
+    app.use(
+      express.static(config.webDistDir, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('sw.js')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          } else if (filePath.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+          }
+        },
+      })
+    );
+    app.get(/^(?!\/api|\/uploads).*/, (_req, res) => {
+      res.sendFile(path.join(config.webDistDir, 'index.html'));
+    });
+  }
+
+  // Central error handler (never leaks stack traces)
+  app.use((err, _req, res, _next) => {
+    if (err?.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Uploaded file is too large (max 8 MB).' });
+    }
+    if (err?.status === 404) {
+      return res.status(404).json({ error: 'File not found.' });
+    }
+    console.error('[dayrack]', err?.message || err);
+    return res.status(500).json({ error: 'Something went wrong on our server. Please try again.' });
+  });
+
+  return app;
+}
+
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
+
+if (isMain) {
+  const db = getDb();
+  if (config.enableDemoAccount) {
+    ensureDemoAccount(db);
+    ensureDemoFormalSeed(db);
+    ensureDemoComfortSeed(db);
+  }
+  const app = createApp();
+  app.listen(config.port, '0.0.0.0', () => {
+    const lans = getLanAddresses(config.port);
+    console.log(`My Wardrobe server listening on http://localhost:${config.port}`);
+    if (lans.length > 0) {
+      console.log(`My Wardrobe LAN URL (same Wi-Fi): ${lans[0].baseUrl}`);
+    }
+  });
+}

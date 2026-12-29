@@ -1,0 +1,15 @@
+{
+  "name": "dayrack",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "My Wardrobe — Private AI wardrobe and daily outfit stylist",
+  "scripts": {
+    "install:all": "npm.cmd --prefix server install && npm.cmd --prefix web install",
+    "dev:server": "npm.cmd --prefix server run dev",
+    "dev:web": "npm.cmd --prefix web run dev",
+    "build": "npm.cmd --prefix web run build",
+    "start": "node server/src/index.js",
+    "test": "npm.cmd --prefix server test"
+  }
+}
