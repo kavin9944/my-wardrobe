@@ -65,6 +65,18 @@ export function createApp() {
     res.json({ status: 'ok', service: 'dayrack-api', timestamp: new Date().toISOString() });
   });
 
+  // Android APK status check (prevents frontend from triggering a broken 0.11 KB download when APK is not uploaded yet)
+  app.get('/api/apk-status', (_req, res) => {
+    const externalUrl = String(process.env.APK_DOWNLOAD_URL || '').trim();
+    if (/^https?:\/\//i.test(externalUrl)) {
+      return res.json({ available: true, mode: 'external' });
+    }
+    const downloadsDir = path.resolve(config.rootDir, 'server/downloads');
+    const apkPath = path.resolve(downloadsDir, 'my-wardrobe.apk');
+    const exists = apkPath.startsWith(downloadsDir) && fs.existsSync(apkPath);
+    return res.json({ available: exists, mode: exists ? 'local' : 'missing' });
+  });
+
   // Android APK download endpoint (serves local server/downloads/my-wardrobe.apk or redirects to APK_DOWNLOAD_URL)
   app.get('/download-apk', (_req, res) => {
     const externalUrl = String(process.env.APK_DOWNLOAD_URL || '').trim();

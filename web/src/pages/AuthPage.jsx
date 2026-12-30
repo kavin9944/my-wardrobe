@@ -13,13 +13,39 @@ export function AuthPage({ onAuthSuccess, onToast }) {
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [isMobileAndroid, setIsMobileAndroid] = useState(false);
+  const [apkStatus, setApkStatus] = useState({ checked: false, available: false });
+  const [apkNotice, setApkNotice] = useState('');
 
   useEffect(() => {
     if (typeof navigator === 'undefined') return;
     const ua = navigator.userAgent || '';
     const isAndroidOrMobile = /Android/i.test(ua) || (/Mobile/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua));
     setIsMobileAndroid(isAndroidOrMobile);
+    if (isAndroidOrMobile) {
+      fetch('/api/apk-status')
+        .then((r) => r.json())
+        .then((data) => setApkStatus({ checked: true, available: Boolean(data?.available) }))
+        .catch(() => setApkStatus({ checked: true, available: false }));
+    }
   }, []);
+
+  const handleDownloadApk = async (e) => {
+    e.preventDefault();
+    setApkNotice('');
+    try {
+      const res = await fetch('/api/apk-status');
+      const data = await res.json().catch(() => ({ available: false }));
+      if (!data?.available) {
+        setApkStatus({ checked: true, available: false });
+        setApkNotice('APK is not uploaded yet. You can still tap Chrome menu (⋮) → Add to Home screen to install now.');
+        return;
+      }
+      setApkStatus({ checked: true, available: true });
+      window.location.href = '/download-apk';
+    } catch {
+      setApkNotice('Could not reach the server to check the APK file.');
+    }
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -161,14 +187,19 @@ export function AuthPage({ onAuthSuccess, onToast }) {
 
           {isMobileAndroid && (
             <div className="md:hidden mt-5 pt-5 border-t border-[#1b2e44]/12 max-w-[380px]">
-              <a
-                href="/download-apk"
+              <button
+                type="button"
+                onClick={handleDownloadApk}
                 className="btn-secondary w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-[14px]"
-                download="my-wardrobe.apk"
               >
                 <Download size={16} />
-                Download as App (APK)
-              </a>
+                {apkStatus.checked && !apkStatus.available ? 'APK not uploaded yet' : 'Download as App (APK)'}
+              </button>
+              {apkNotice && (
+                <p className="mt-2 text-[12px] text-[#8f2d26] text-center" role="status">
+                  {apkNotice}
+                </p>
+              )}
               <p className="mt-2 text-[12px] text-[#4f5d6d] text-center">
                 Android only — allow &lsquo;Install from unknown sources&rsquo; if prompted.
               </p>
