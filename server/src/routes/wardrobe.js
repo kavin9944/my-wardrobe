@@ -3,10 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, formatGarment } from '../db.js';
+import { getStore, formatGarment, safeJsonParse } from '../store/index.js';
 import { requireAuth, requireOwnedProfile } from '../auth.js';
 import { createRateLimiter, detectImageType, safeDeleteUpload, saveValidatedDataUrl } from '../security.js';
-import { decryptSecret } from '../crypto.js';
 import { config } from '../config.js';
 import { fetchGarmentFromUrl } from '../services/imageMeta.js';
 import { analyzeGarmentPhotoWithGemini } from '../services/aiProviders.js';
@@ -74,12 +73,9 @@ const garmentCreateSchema = z.object({
 
 const garmentPatchSchema = garmentCreateSchema.partial();
 
-router.get('/:id/garments', requireOwnedProfile, (req, res) => {
-  const db = getDb();
+router.get('/:id/garments', requireOwnedProfile, async (req, res) => {
   const { q, category, color, status, style, fabric, noIron } = req.query;
-  const rows = db
-    .prepare('SELECT * FROM garments WHERE profile_id = ? ORDER BY created_at DESC')
-    .all(req.profileRow.id);
+  const rows = await getStore().getGarments(req.profileRow.id);
   let items = rows.map(formatGarment);
 
   if (category && category !== 'all') {
@@ -146,7 +142,7 @@ router.post('/:id/garments', requireOwnedProfile, async (req, res) => {
     storedImage = d.imagePath;
   }
 
-  const db = getDb();
+  const store = getStore();
   const id = `gar_${crypto.randomUUID().slice(0, 14)}`;
   const now = new Date().toISOString();
 
@@ -162,36 +158,33 @@ router.post('/:id/garments', requireOwnedProfile, async (req, res) => {
   const finalFormality = d.formality ?? (inferred.isFormal ? Math.max(inferred.formality, simpleRule.formality) : simpleRule.formality);
   const finalNoIron = d.noIron !== undefined ? d.noIron : d.no_iron !== undefined ? d.no_iron : inferred.noIron;
 
-  db.prepare(
-    `INSERT INTO garments (
-      id, profile_id, name, category, sub_category, color, secondary_color, brand,
-      style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, image_public_id, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '', ?)`
-  ).run(
+  await store.createGarment({
     id,
-    req.profileRow.id,
-    d.name,
-    d.category,
-    d.subCategory,
-    d.color.toLowerCase(),
-    d.secondaryColor.toLowerCase(),
-    d.brand,
-    JSON.stringify(finalStyleTags),
-    JSON.stringify(d.seasons),
-    finalFormality,
-    d.warmth,
-    d.rainSafe ? 1 : 0,
-    finalFabric ?? null,
-    finalNoIron ? 1 : 0,
-    d.status,
-    storedImage,
-    imagePublicId,
-    d.notes,
-    now
-  );
+    profile_id: req.profileRow.id,
+    name: d.name,
+    category: d.category,
+    sub_category: d.subCategory,
+    color: d.color.toLowerCase(),
+    secondary_color: d.secondaryColor.toLowerCase(),
+    brand: d.brand,
+    style_tags_json: JSON.stringify(finalStyleTags),
+    seasons_json: JSON.stringify(d.seasons),
+    formality: finalFormality,
+    warmth: d.warmth,
+    rain_safe: d.rainSafe ? 1 : 0,
+    fabric: finalFabric ?? null,
+    no_iron: finalNoIron ? 1 : 0,
+    status: d.status,
+    image_path: storedImage,
+    image_public_id: imagePublicId,
+    wear_count: 0,
+    last_worn_at: null,
+    notes: d.notes,
+    source_url: '',
+    created_at: now,
+  });
 
-  const created = db.prepare('SELECT * FROM garments WHERE id = ?').get(id);
+  const created = await store.getGarment(id, req.profileRow.id);
   return res.status(201).json({ garment: formatGarment(created) });
 });
 
@@ -224,10 +217,8 @@ router.post('/:id/garments/analyze-photo', requireOwnedProfile, analyzeLimiter, 
       return res.status(400).json({ error: 'File contents do not match a valid image format.' });
     }
   } else if (parsed.data.garmentId) {
-    const db = getDb();
-    const row = db
-      .prepare('SELECT image_path FROM garments WHERE id = ? AND profile_id = ?')
-      .get(parsed.data.garmentId, req.profileRow.id);
+    const store = getStore();
+    const row = await store.getGarment(parsed.data.garmentId, req.profileRow.id);
     if (!row?.image_path) {
       return res.status(404).json({ error: 'No stored photo found for this piece.' });
     }
@@ -256,10 +247,8 @@ router.post('/:id/garments/analyze-photo', requireOwnedProfile, analyzeLimiter, 
     return res.status(400).json({ error: 'Provide an imageDataUrl or garmentId.' });
   }
 
-  const db = getDb();
-  const conn = db
-    .prepare('SELECT api_key_enc, model FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-    .get(req.profileRow.id, 'gemini', 'connected');
+  const store = getStore();
+  const conn = await store.getAiConnection(req.profileRow.id, 'gemini');
 
   if (!conn) {
     return res.json({
@@ -269,6 +258,7 @@ router.post('/:id/garments/analyze-photo', requireOwnedProfile, analyzeLimiter, 
     });
   }
 
+  const { decryptSecret } = await import('../crypto.js');
   const apiKey = decryptSecret(conn.api_key_enc);
   if (!apiKey) {
     return res.json({
@@ -313,29 +303,36 @@ router.post('/:id/garments/from-url', requireOwnedProfile, async (req, res) => {
     const imported = await fetchGarmentFromUrl(parsed.data.url);
     const meta = inferGarmentMetadata(imported.title, [DEFAULT_STYLE]);
 
-    const db = getDb();
+    const store = getStore();
     const id = `gar_${crypto.randomUUID().slice(0, 14)}`;
     const now = new Date().toISOString();
-    db.prepare(
-      `INSERT INTO garments (
-        id, profile_id, name, category, sub_category, color, style_tags_json, seasons_json,
-        formality, warmth, rain_safe, fabric, no_iron, status, image_path, wear_count, notes, source_url, created_at
-      ) VALUES (?, ?, ?, ?, '', 'navy', ?, '["All season"]', ?, 2, 0, ?, ?, 'clean', ?, 0, 'Imported from link.', ?, ?)`
-    ).run(
+    await store.createGarment({
       id,
-      req.profileRow.id,
-      imported.title,
-      meta.category,
-      JSON.stringify(meta.styleTags),
-      meta.formality,
-      meta.fabric ?? null,
-      meta.noIron ? 1 : 0,
-      imported.publicUrl,
-      imported.sourceUrl,
-      now
-    );
+      profile_id: req.profileRow.id,
+      name: imported.title,
+      category: meta.category,
+      sub_category: '',
+      color: 'navy',
+      secondary_color: '',
+      brand: '',
+      style_tags_json: JSON.stringify(meta.styleTags),
+      seasons_json: JSON.stringify(['All season']),
+      formality: meta.formality,
+      warmth: 2,
+      rain_safe: 0,
+      fabric: meta.fabric ?? null,
+      no_iron: meta.noIron ? 1 : 0,
+      status: 'clean',
+      image_path: imported.publicUrl,
+      image_public_id: null,
+      wear_count: 0,
+      last_worn_at: null,
+      notes: 'Imported from link.',
+      source_url: imported.sourceUrl,
+      created_at: now,
+    });
 
-    const created = db.prepare('SELECT * FROM garments WHERE id = ?').get(id);
+    const created = await store.getGarment(id, req.profileRow.id);
     return res.status(201).json({ garment: formatGarment(created) });
   } catch (err) {
     return res.status(400).json({ error: err.message || 'Could not import from that link.' });
@@ -347,10 +344,8 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid garment update.' });
   }
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM garments WHERE id = ? AND profile_id = ?')
-    .get(req.params.gid, req.profileRow.id);
+  const store = getStore();
+  const row = await store.getGarment(req.params.gid, req.profileRow.id);
   if (!row) return res.status(404).json({ error: 'Piece not found in your closet.' });
 
   const d = parsed.data;
@@ -402,48 +397,38 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   const nextNoIron =
     d.noIron !== undefined ? (d.noIron ? 1 : 0) : d.no_iron !== undefined ? (d.no_iron ? 1 : 0) : row.no_iron;
 
-  db.prepare(
-    `UPDATE garments SET
-      name = ?, category = ?, sub_category = ?, color = ?, secondary_color = ?, brand = ?,
-      style_tags_json = ?, seasons_json = ?, formality = ?, warmth = ?, rain_safe = ?,
-      fabric = ?, no_iron = ?, status = ?, notes = ?, image_path = ?, image_public_id = ?
-     WHERE id = ? AND profile_id = ?`
-  ).run(
-    d.name ?? row.name,
-    nextCategory,
-    d.subCategory ?? row.sub_category,
-    d.color ? d.color.toLowerCase() : row.color,
-    d.secondaryColor !== undefined ? d.secondaryColor.toLowerCase() : row.secondary_color,
-    d.brand ?? row.brand,
-    nextStyleTags,
-    d.seasons ? JSON.stringify(d.seasons) : row.seasons_json,
-    nextFormality,
-    d.warmth ?? row.warmth,
-    d.rainSafe !== undefined ? (d.rainSafe ? 1 : 0) : row.rain_safe,
-    nextFabric ?? null,
-    nextNoIron,
-    d.status ?? row.status,
-    d.notes ?? row.notes,
-    nextImagePath,
-    nextImagePublicId,
-    row.id,
-    req.profileRow.id
-  );
+  await store.updateGarment(row.id, req.profileRow.id, {
+    name: d.name ?? row.name,
+    category: nextCategory,
+    sub_category: d.subCategory ?? row.sub_category,
+    color: d.color ? d.color.toLowerCase() : row.color,
+    secondary_color: d.secondaryColor !== undefined ? d.secondaryColor.toLowerCase() : row.secondary_color,
+    brand: d.brand ?? row.brand,
+    style_tags_json: nextStyleTags,
+    seasons_json: d.seasons ? JSON.stringify(d.seasons) : row.seasons_json,
+    formality: nextFormality,
+    warmth: d.warmth ?? row.warmth,
+    rain_safe: d.rainSafe !== undefined ? (d.rainSafe ? 1 : 0) : row.rain_safe,
+    fabric: nextFabric ?? null,
+    no_iron: nextNoIron,
+    status: d.status ?? row.status,
+    notes: d.notes ?? row.notes,
+    image_path: nextImagePath,
+    image_public_id: nextImagePublicId,
+  });
   if (newUploadedPath && row.image_path && row.image_path !== newUploadedPath && row.image_path.startsWith('/uploads/')) {
     safeDeleteUpload(row.image_path, config.uploadsDir);
   }
   if (replacedOldCloudinaryId) {
     await deleteFromCloudinary(replacedOldCloudinaryId);
   }
-  const updated = db.prepare('SELECT * FROM garments WHERE id = ?').get(row.id);
+  const updated = await store.getGarment(row.id, req.profileRow.id);
   return res.json({ garment: formatGarment(updated) });
 });
 
 router.delete('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM garments WHERE id = ? AND profile_id = ?')
-    .get(req.params.gid, req.profileRow.id);
+  const store = getStore();
+  const row = await store.getGarment(req.params.gid, req.profileRow.id);
   if (!row) return res.status(404).json({ error: 'Piece not found.' });
   if (row.image_public_id) {
     await deleteFromCloudinary(row.image_public_id);
@@ -451,7 +436,7 @@ router.delete('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   if (row.image_path && row.image_path.startsWith('/uploads/')) {
     safeDeleteUpload(row.image_path, config.uploadsDir);
   }
-  db.prepare('DELETE FROM garments WHERE id = ? AND profile_id = ?').run(row.id, req.profileRow.id);
+  await store.deleteGarment(row.id, req.profileRow.id);
   return res.json({ ok: true });
 });
 

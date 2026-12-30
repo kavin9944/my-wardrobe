@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, formatGarment, safeJsonParse } from '../db.js';
+import { getStore, formatGarment, safeJsonParse } from '../store/index.js';
 import { requireAuth } from '../auth.js';
 import { hashToken, randomToken, decryptSecret } from '../crypto.js';
 import { config } from '../config.js';
@@ -54,10 +54,11 @@ function closeCaptureStreams(sessionId) {
   sseSubscribers.delete(sessionId);
 }
 
-function expireIfStale(row, db) {
+async function expireIfStale(row) {
   if (!row) return null;
+  const store = getStore();
   if (row.status === 'active' && new Date(row.expires_at).getTime() <= Date.now()) {
-    db.prepare('UPDATE capture_sessions SET status = ? WHERE id = ?').run('expired', row.id);
+    await store.updateCaptureSession(row.id, { status: 'expired' });
     emitCaptureEvent(row.id, 'session_closed', { reason: 'expired', sessionId: row.id });
     closeCaptureStreams(row.id);
     return { ...row, status: 'expired' };
@@ -65,24 +66,18 @@ function expireIfStale(row, db) {
   return row;
 }
 
-function lookupCaptureSessionByToken(rawToken, db) {
+async function lookupCaptureSessionByToken(rawToken) {
+  const store = getStore();
   const token = String(rawToken || '').trim();
   if (token.length < 16 || token.length > 160) {
     return { ok: false, status: 401, error: 'Invalid camera session link.' };
   }
   const tokenHash = hashToken(token);
-  const row = db
-    .prepare(
-      `SELECT cs.*, p.name AS profile_name, p.styles_json AS profile_styles_json
-       FROM capture_sessions cs
-       JOIN profiles p ON p.id = cs.profile_id
-       WHERE cs.token_hash = ?`
-    )
-    .get(tokenHash);
+  const row = await store.getCaptureSessionByToken(tokenHash);
   if (!row) {
     return { ok: false, status: 401, error: 'Camera session link not found.' };
   }
-  const fresh = expireIfStale(row, db);
+  const fresh = await expireIfStale(row);
   if (fresh.status === 'revoked') {
     return { ok: false, status: 403, error: 'This camera session has been disconnected.' };
   }
@@ -92,20 +87,10 @@ function lookupCaptureSessionByToken(rawToken, db) {
   return { ok: true, row: fresh };
 }
 
-function revokeSessionRow(sessionId, reason, db) {
-  const row = db.prepare('SELECT status FROM capture_sessions WHERE id = ?').get(sessionId);
-  if (!row) return false;
-  if (row.status === 'active') {
-    db.prepare('UPDATE capture_sessions SET status = ? WHERE id = ?').run('revoked', sessionId);
-  }
-  emitCaptureEvent(sessionId, 'session_closed', { reason, sessionId });
-  closeCaptureStreams(sessionId);
-  return true;
+async function revokeSessionRow(sessionId) {
+  const store = getStore();
+  await store.updateCaptureSession(sessionId, { status: 'revoked' });
 }
-
-const publicCaptureLimiter = createRateLimiter({ windowMs: 60_000, max: 60 });
-const publicUploadLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
-const publicAnalyzeLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
 
 // ---------------------------------------------------------------------------
 // Authenticated desktop session endpoints (/api/capture-sessions)
@@ -113,17 +98,15 @@ const publicAnalyzeLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
 export const captureSessionRoutes = Router();
 captureSessionRoutes.use(requireAuth);
 
-captureSessionRoutes.post('/', (req, res) => {
+captureSessionRoutes.post('/', async (req, res) => {
   const schema = z.object({ profileId: z.string().trim().min(1).max(80) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: 'profileId is required.' });
   }
 
-  const db = getDb();
-  const profileRow = db
-    .prepare('SELECT id, name FROM profiles WHERE id = ? AND user_id = ?')
-    .get(parsed.data.profileId, req.user.id);
+  const store = getStore();
+  const profileRow = await store.getProfile(parsed.data.profileId, req.user.id);
   if (!profileRow) {
     return res.status(404).json({ error: 'Profile not found.' });
   }
@@ -134,11 +117,17 @@ captureSessionRoutes.post('/', (req, res) => {
   const now = new Date();
   const expires = new Date(now.getTime() + CAPTURE_TTL_MS);
 
-  db.prepare(
-    `INSERT INTO capture_sessions (
-      id, token_hash, user_id, profile_id, status, connected_at, created_at, expires_at, photo_count
-    ) VALUES (?, ?, ?, ?, 'active', NULL, ?, ?, 0)`
-  ).run(sessionId, tokenHash, req.user.id, profileRow.id, now.toISOString(), expires.toISOString());
+  await store.createCaptureSession({
+    id: sessionId,
+    token_hash: tokenHash,
+    user_id: req.user.id,
+    profile_id: profileRow.id,
+    status: 'active',
+    connected_at: null,
+    created_at: now.toISOString(),
+    expires_at: expires.toISOString(),
+    photo_count: 0,
+  });
 
   const { lanUrls, recommendedUrl } = buildCaptureSessionUrls(req, token);
   return res.status(201).json({
@@ -151,16 +140,14 @@ captureSessionRoutes.post('/', (req, res) => {
   });
 });
 
-captureSessionRoutes.get('/:sessionId/events', (req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM capture_sessions WHERE id = ? AND user_id = ?')
-    .get(req.params.sessionId, req.user.id);
+captureSessionRoutes.get('/:sessionId/events', async (req, res) => {
+  const store = getStore();
+  const row = await store.getCaptureSession(req.params.sessionId, req.user.id);
   if (!row) {
     return res.status(404).json({ error: 'Capture session not found.' });
   }
 
-  const fresh = expireIfStale(row, db);
+  const fresh = await expireIfStale(row);
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -184,9 +171,9 @@ captureSessionRoutes.get('/:sessionId/events', (req, res) => {
   if (!sseSubscribers.has(fresh.id)) sseSubscribers.set(fresh.id, new Set());
   sseSubscribers.get(fresh.id).add(res);
 
-  const heartbeat = setInterval(() => {
+  const heartbeat = setInterval(async () => {
     try {
-      const current = db.prepare('SELECT status, expires_at FROM capture_sessions WHERE id = ?').get(fresh.id);
+      const current = await store.getCaptureSession(fresh.id, req.user.id);
       if (!current || current.status !== 'active') {
         writeSse(res, 'session_closed', { reason: current?.status || 'revoked', sessionId: fresh.id });
         clearInterval(heartbeat);
@@ -194,7 +181,7 @@ captureSessionRoutes.get('/:sessionId/events', (req, res) => {
         return;
       }
       if (new Date(current.expires_at).getTime() <= Date.now()) {
-        expireIfStale({ ...current, id: fresh.id }, db);
+        await expireIfStale({ ...current, id: fresh.id });
         clearInterval(heartbeat);
         return;
       }
@@ -214,15 +201,13 @@ captureSessionRoutes.get('/:sessionId/events', (req, res) => {
   });
 });
 
-captureSessionRoutes.delete('/:sessionId', (req, res) => {
-  const db = getDb();
-  const row = db
-    .prepare('SELECT id FROM capture_sessions WHERE id = ? AND user_id = ?')
-    .get(req.params.sessionId, req.user.id);
+captureSessionRoutes.delete('/:sessionId', async (req, res) => {
+  const store = getStore();
+  const row = await store.getCaptureSession(req.params.sessionId, req.user.id);
   if (!row) {
     return res.status(404).json({ error: 'Capture session not found.' });
   }
-  revokeSessionRow(row.id, 'revoked_by_desktop', db);
+  await revokeSessionRow(row.id, 'revoked_by_desktop');
   return res.json({ ok: true });
 });
 
@@ -230,19 +215,22 @@ captureSessionRoutes.delete('/:sessionId', (req, res) => {
 // Public token-scoped mobile upload endpoints (/api/capture/:token/...)
 // Strictly upload-only — never exposes settings, other garments, AI keys, or cookies
 // ---------------------------------------------------------------------------
+const publicCaptureLimiter = createRateLimiter({ windowMs: 60_000, max: 60 });
+const publicUploadLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
+const publicAnalyzeLimiter = createRateLimiter({ windowMs: 60_000, max: 25 });
+
 export const capturePublicRoutes = Router();
 
-capturePublicRoutes.get('/:token/status', publicCaptureLimiter, (req, res) => {
-  const db = getDb();
-  const check = lookupCaptureSessionByToken(req.params.token, db);
+capturePublicRoutes.get('/:token/status', publicCaptureLimiter, async (req, res) => {
+  const check = await lookupCaptureSessionByToken(req.params.token);
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error });
   }
   const row = check.row;
   const nowIso = new Date().toISOString();
+  const store = getStore();
   if (!row.connected_at) {
-    db.prepare('UPDATE capture_sessions SET connected_at = ? WHERE id = ?').run(nowIso, row.id);
-    row.connected_at = nowIso;
+    await store.updateCaptureSession(row.id, { connected_at: nowIso });
     emitCaptureEvent(row.id, 'phone_connected', {
       sessionId: row.id,
       connectedAt: nowIso,
@@ -256,11 +244,7 @@ capturePublicRoutes.get('/:token/status', publicCaptureLimiter, (req, res) => {
     });
   }
 
-  const hasGemini = Boolean(
-    db
-      .prepare('SELECT 1 FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-      .get(row.profile_id, 'gemini', 'connected')
-  );
+  const hasGemini = Boolean(await store.getAiConnection(row.profile_id, 'gemini'));
 
   return res.json({
     profileName: row.profile_name,
@@ -271,8 +255,7 @@ capturePublicRoutes.get('/:token/status', publicCaptureLimiter, (req, res) => {
 });
 
 capturePublicRoutes.post('/:token/analyze', publicAnalyzeLimiter, async (req, res) => {
-  const db = getDb();
-  const check = lookupCaptureSessionByToken(req.params.token, db);
+  const check = await lookupCaptureSessionByToken(req.params.token);
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error });
   }
@@ -291,9 +274,7 @@ capturePublicRoutes.post('/:token/analyze', publicAnalyzeLimiter, async (req, re
     return res.status(400).json({ error: 'File contents do not match a valid image format.' });
   }
 
-  const conn = db
-    .prepare('SELECT api_key_enc, model FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-    .get(check.row.profile_id, 'gemini', 'connected');
+  const conn = await getStore().getAiConnection(check.row.profile_id, 'gemini');
   if (!conn) {
     return res.json({ aiUsed: false, reason: 'not_connected' });
   }
@@ -338,8 +319,7 @@ const uploadSchema = z.object({
 });
 
 capturePublicRoutes.post('/:token/upload', publicUploadLimiter, async (req, res) => {
-  const db = getDb();
-  const check = lookupCaptureSessionByToken(req.params.token, db);
+  const check = await lookupCaptureSessionByToken(req.params.token);
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error });
   }
@@ -350,6 +330,7 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, async (req, res)
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid upload payload.' });
   }
   const d = parsed.data;
+  const store = getStore();
 
   let storedUrl = null;
   let imagePublicId = null;
@@ -398,51 +379,51 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, async (req, res)
   const gid = `gar_${crypto.randomUUID().slice(0, 14)}`;
   const now = new Date().toISOString();
 
-  db.prepare(
-    `INSERT INTO garments (
-      id, profile_id, name, category, sub_category, color, secondary_color, brand,
-      style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, image_public_id, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, '', ?, ?, '', ?, '["All season"]', ?, 2, 0, ?, ?, 'clean', ?, ?, 0, 'Added via phone camera.', '', ?)`
-  ).run(
-    gid,
-    row.profile_id,
-    baseName,
-    finalCategory,
-    chosenColor,
-    chosenSecondary,
-    JSON.stringify(simpleRule.styleTags),
-    simpleRule.formality,
-    finalFabric ?? null,
-    finalNoIron ? 1 : 0,
-    storedUrl,
-    imagePublicId,
-    now
-  );
+  await store.createGarment({
+    id: gid,
+    profile_id: row.profile_id,
+    name: baseName,
+    category: finalCategory,
+    sub_category: '',
+    color: chosenColor,
+    secondary_color: chosenSecondary,
+    brand: '',
+    style_tags_json: JSON.stringify(simpleRule.styleTags),
+    seasons_json: JSON.stringify(['All season']),
+    formality: simpleRule.formality,
+    warmth: 2,
+    rain_safe: 0,
+    fabric: finalFabric ?? null,
+    no_iron: finalNoIron ? 1 : 0,
+    status: 'clean',
+    image_path: storedUrl,
+    image_public_id: imagePublicId,
+    wear_count: 0,
+    last_worn_at: null,
+    notes: 'Added via phone camera.',
+    source_url: '',
+    created_at: now,
+  });
 
-  db.prepare('UPDATE capture_sessions SET photo_count = photo_count + 1, connected_at = COALESCE(connected_at, ?) WHERE id = ?').run(
-    now,
-    row.id
-  );
+  await store.updateCaptureSession(row.id, { photo_count: (row.photo_count || 0) + 1, connected_at: row.connected_at || now });
 
-  const created = formatGarment(db.prepare('SELECT * FROM garments WHERE id = ?').get(gid));
-  const updatedCount = db.prepare('SELECT photo_count FROM capture_sessions WHERE id = ?').get(row.id)?.photo_count || 1;
+  const created = await store.getGarment(gid, row.profile_id);
+  const updatedCount = (row.photo_count || 0) + 1;
 
   emitCaptureEvent(row.id, 'garment_added', {
     sessionId: row.id,
-    garment: created,
+    garment: formatGarment(created),
     photoCount: updatedCount,
   });
 
-  return res.status(201).json({ garment: created, photoCount: updatedCount });
+  return res.status(201).json({ garment: formatGarment(created), photoCount: updatedCount });
 });
 
-capturePublicRoutes.post('/:token/close', publicCaptureLimiter, (req, res) => {
-  const db = getDb();
-  const check = lookupCaptureSessionByToken(req.params.token, db);
+capturePublicRoutes.post('/:token/close', publicCaptureLimiter, async (req, res) => {
+  const check = await lookupCaptureSessionByToken(req.params.token);
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error });
   }
-  revokeSessionRow(check.row.id, 'disconnected_by_phone', db);
+  await revokeSessionRow(check.row.id, 'disconnected_by_phone');
   return res.json({ ok: true });
 });

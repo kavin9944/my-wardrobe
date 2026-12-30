@@ -1,13 +1,14 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, formatProfile } from '../db.js';
+import { getStore, formatProfile, safeJsonParse } from '../store/index.js';
 import { requireAuth, requireOwnedProfile } from '../auth.js';
 import { safeDeleteUpload, saveValidatedDataUrl } from '../security.js';
 import { config } from '../config.js';
 import { geocodeTown } from '../services/weather.js';
 import { computeWardrobeGaps, formatLearnedSummary } from '../services/stylistEngine.js';
 import { seedStarterWardrobeForProfile } from '../seed.js';
+import { deleteFromCloudinary, isCloudinaryConfigured, uploadDataUrlToCloudinary } from '../services/cloudinary.js';
 import { DEFAULT_STYLE, STYLE_OPTIONS, isValidStyleTag, normalizeStyleList } from '../../../shared/styles.js';
 
 const router = Router();
@@ -65,25 +66,13 @@ const patchSchema = z.object({
     .optional(),
 });
 
-function hydrateProfile(row, db) {
+async function hydrateProfile(row) {
+  if (!row) return null;
+  const store = getStore();
   const base = formatProfile(row);
-  const pieceCount = db.prepare('SELECT COUNT(*) AS cnt FROM garments WHERE profile_id = ?').get(row.id).cnt;
-  const memories = db
-    .prepare('SELECT id, note, source, created_at FROM memories WHERE profile_id = ? ORDER BY created_at DESC')
-    .all(row.id);
-  const garmentRows = db
-    .prepare('SELECT category, sub_category AS subCategory, formality, style_tags_json, rain_safe AS rainSafe FROM garments WHERE profile_id = ?')
-    .all(row.id)
-    .map((g) => ({
-      ...g,
-      styleTags: (() => {
-        try {
-          return g.style_tags_json ? JSON.parse(g.style_tags_json) : [];
-        } catch {
-          return [];
-        }
-      })(),
-    }));
+  const pieceCount = await store.countGarments(row.id);
+  const memories = await store.getMemories(row.id);
+  const garmentRows = await store.getGarmentRowsForGaps(row.id);
   const gaps = computeWardrobeGaps(garmentRows, base.shopping, base);
   return {
     ...base,
@@ -94,12 +83,9 @@ function hydrateProfile(row, db) {
   };
 }
 
-router.get('/', (req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM profiles WHERE user_id = ? ORDER BY created_at ASC')
-    .all(req.user.id);
-  return res.json({ profiles: rows.map((r) => hydrateProfile(r, db)) });
+router.get('/', async (req, res) => {
+  const rows = await getStore().getProfiles(req.user.id);
+  return res.json({ profiles: await Promise.all(rows.map((r) => hydrateProfile(r))) });
 });
 
 router.post('/', async (req, res) => {
@@ -107,40 +93,36 @@ router.post('/', async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid profile data.' });
   }
-  const db = getDb();
+  const store = getStore();
   const now = new Date().toISOString();
   const id = `prf_${crypto.randomUUID().slice(0, 14)}`;
   const geo = parsed.data.town ? await geocodeTown(parsed.data.town) : null;
 
-  db.prepare(
-    `INSERT INTO profiles (
-      id, user_id, name, wear_type, styles_json, town, latitude, longitude,
-      avatar_variant, onboarded, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`
-  ).run(
+  await store.createProfile({
     id,
-    req.user.id,
-    parsed.data.name,
-    parsed.data.wearType,
-    JSON.stringify(parsed.data.styles),
-    parsed.data.town || 'Bengaluru',
-    geo?.latitude ?? null,
-    geo?.longitude ?? null,
-    Math.random() > 0.5 ? 'arjun' : 'meera',
-    now,
-    now
-  );
+    user_id: req.user.id,
+    name: parsed.data.name,
+    wear_type: parsed.data.wearType,
+    styles_json: JSON.stringify(parsed.data.styles),
+    town: parsed.data.town || 'Bengaluru',
+    latitude: geo?.latitude ?? null,
+    longitude: geo?.longitude ?? null,
+    avatar_variant: Math.random() > 0.5 ? 'arjun' : 'meera',
+    onboarded: 0,
+    created_at: now,
+    updated_at: now,
+  });
 
   if (parsed.data.seedSample) {
-    seedStarterWardrobeForProfile(id, db);
+    await seedStarterWardrobeForProfile(id, store);
   }
 
-  const row = db.prepare('SELECT * FROM profiles WHERE id = ?').get(id);
-  return res.status(201).json({ profile: hydrateProfile(row, db) });
+  const row = await store.getProfileById(id);
+  return res.status(201).json({ profile: await hydrateProfile(row) });
 });
 
-router.get('/:id', requireOwnedProfile, (req, res) => {
-  return res.json({ profile: hydrateProfile(req.profileRow, getDb()) });
+router.get('/:id', requireOwnedProfile, async (req, res) => {
+  return res.json({ profile: await hydrateProfile(req.profileRow) });
 });
 
 router.patch('/:id', requireOwnedProfile, async (req, res) => {
@@ -167,131 +149,140 @@ router.patch('/:id', requireOwnedProfile, async (req, res) => {
   };
 
   const now = new Date().toISOString();
-  const db = getDb();
-  db.prepare(
-    `UPDATE profiles SET
-      name = ?, wear_type = ?, styles_json = ?, town = ?, latitude = ?, longitude = ?,
-      photo_consent = ?, onboarded = ?,
-      size_shirt = ?, size_tshirt = ?, size_trousers = ?, size_shoes = ?, size_jacket = ?, fit_notes = ?,
-      morning_alert_time = ?, morning_alert_enabled = ?,
-      fav_shops = ?, budget_shirt = ?, budget_trousers = ?, budget_shoes = ?, budget_jacket = ?, currency = ?,
-      updated_at = ?
-     WHERE id = ? AND user_id = ?`
-  ).run(
-    d.name ?? r.name,
-    d.wearType ?? r.wear_type,
-    d.styles ? JSON.stringify(d.styles) : r.styles_json,
+  const store = getStore();
+  await store.updateProfile(r.id, req.user.id, {
+    name: d.name ?? r.name,
+    wear_type: d.wearType ?? r.wear_type,
+    styles_json: d.styles ? JSON.stringify(d.styles) : r.styles_json,
     town,
-    lat,
-    lon,
-    d.photoConsent !== undefined ? (d.photoConsent ? 1 : 0) : r.photo_consent,
-    d.onboarded !== undefined ? (d.onboarded ? 1 : 0) : r.onboarded,
-    d.sizes?.shirt ?? r.size_shirt,
-    d.sizes?.tshirt ?? r.size_tshirt,
-    d.sizes?.trousers ?? r.size_trousers,
-    d.sizes?.shoes ?? r.size_shoes,
-    d.sizes?.jacket ?? r.size_jacket,
-    d.sizes?.fitNotes ?? r.fit_notes,
-    d.day?.morningAlertTime ?? r.morning_alert_time,
-    d.day?.morningAlertEnabled !== undefined ? (d.day.morningAlertEnabled ? 1 : 0) : r.morning_alert_enabled,
-    d.shopping?.favShops ?? r.fav_shops,
-    numOrNull(d.shopping?.budgetShirt, r.budget_shirt),
-    numOrNull(d.shopping?.budgetTrousers, r.budget_trousers),
-    numOrNull(d.shopping?.budgetShoes, r.budget_shoes),
-    numOrNull(d.shopping?.budgetJacket, r.budget_jacket),
-    d.shopping?.currency ?? r.currency,
-    now,
-    r.id,
-    req.user.id
-  );
+    latitude: lat,
+    longitude: lon,
+    photo_consent: d.photoConsent !== undefined ? (d.photoConsent ? 1 : 0) : r.photo_consent,
+    onboarded: d.onboarded !== undefined ? (d.onboarded ? 1 : 0) : r.onboarded,
+    size_shirt: d.sizes?.shirt ?? r.size_shirt,
+    size_tshirt: d.sizes?.tshirt ?? r.size_tshirt,
+    size_trousers: d.sizes?.trousers ?? r.size_trousers,
+    size_shoes: d.sizes?.shoes ?? r.size_shoes,
+    size_jacket: d.sizes?.jacket ?? r.size_jacket,
+    fit_notes: d.sizes?.fitNotes ?? r.fit_notes,
+    morning_alert_time: d.day?.morningAlertTime ?? r.morning_alert_time,
+    morning_alert_enabled: d.day?.morningAlertEnabled !== undefined ? (d.day.morningAlertEnabled ? 1 : 0) : r.morning_alert_enabled,
+    fav_shops: d.shopping?.favShops ?? r.fav_shops,
+    budget_shirt: numOrNull(d.shopping?.budgetShirt, r.budget_shirt),
+    budget_trousers: numOrNull(d.shopping?.budgetTrousers, r.budget_trousers),
+    budget_shoes: numOrNull(d.shopping?.budgetShoes, r.budget_shoes),
+    budget_jacket: numOrNull(d.shopping?.budgetJacket, r.budget_jacket),
+    currency: d.shopping?.currency ?? r.currency,
+  });
 
-  const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(r.id);
-  return res.json({ profile: hydrateProfile(updated, db) });
+  const updated = await store.getProfileById(r.id);
+  return res.json({ profile: await hydrateProfile(updated) });
 });
 
-router.post('/:id/photo', requireOwnedProfile, (req, res) => {
+router.post('/:id/photo', requireOwnedProfile, async (req, res) => {
   const { dataUrl, consent } = req.body || {};
   if (!dataUrl) {
     return res.status(400).json({ error: 'Please select or capture a photo first.' });
   }
   try {
-    const saved = saveValidatedDataUrl(dataUrl, config.uploadsDir, config.maxUploadBytes);
-    if (req.profileRow.photo_path?.startsWith('/uploads/')) {
-      safeDeleteUpload(req.profileRow.photo_path, config.uploadsDir);
+    let savedPublicUrl = null;
+    let savedPublicId = null;
+
+    if (isCloudinaryConfigured()) {
+      const uploaded = await uploadDataUrlToCloudinary(dataUrl, {
+        folder: `my-wardrobe/profiles/${req.profileRow.id}`,
+      });
+      savedPublicUrl = uploaded.secureUrl;
+      savedPublicId = uploaded.publicId;
+      // Remove previous Cloudinary profile photo if any
+      if (req.profileRow.photo_public_id) {
+        await deleteFromCloudinary(req.profileRow.photo_public_id);
+      }
+    } else {
+      const saved = saveValidatedDataUrl(dataUrl, config.uploadsDir, config.maxUploadBytes);
+      savedPublicUrl = saved.publicUrl;
+      if (req.profileRow.photo_path?.startsWith('/uploads/')) {
+        safeDeleteUpload(req.profileRow.photo_path, config.uploadsDir);
+      }
     }
-    const db = getDb();
-    db.prepare('UPDATE profiles SET photo_path = ?, photo_consent = ?, updated_at = ? WHERE id = ?').run(
-      saved.publicUrl,
-      consent === false ? 0 : 1,
-      new Date().toISOString(),
-      req.profileRow.id
-    );
-    const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.profileRow.id);
-    return res.json({ profile: hydrateProfile(updated, db) });
+
+    const store = getStore();
+    await store.updateProfile(req.profileRow.id, req.user.id, {
+      photo_path: savedPublicUrl,
+      photo_public_id: savedPublicId,
+      photo_consent: consent === false ? 0 : 1,
+    });
+    const updated = await store.getProfileById(req.profileRow.id);
+    return res.json({ profile: await hydrateProfile(updated) });
   } catch (err) {
     return res.status(400).json({ error: err.message || 'Could not save photo.' });
   }
 });
 
-router.delete('/:id/photo', requireOwnedProfile, (req, res) => {
-  if (req.profileRow.photo_path?.startsWith('/uploads/')) {
+router.delete('/:id/photo', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  if (req.profileRow.photo_public_id) {
+    await deleteFromCloudinary(req.profileRow.photo_public_id);
+  } else if (req.profileRow.photo_path?.startsWith('/uploads/')) {
     safeDeleteUpload(req.profileRow.photo_path, config.uploadsDir);
   }
-  const db = getDb();
-  db.prepare('UPDATE profiles SET photo_path = NULL, updated_at = ? WHERE id = ?').run(
-    new Date().toISOString(),
-    req.profileRow.id
-  );
-  const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.profileRow.id);
-  return res.json({ profile: hydrateProfile(updated, db) });
+  await store.updateProfile(req.profileRow.id, req.user.id, { photo_path: null, photo_public_id: null });
+  const updated = await store.getProfileById(req.profileRow.id);
+  return res.json({ profile: await hydrateProfile(updated) });
 });
 
-router.post('/:id/memory', requireOwnedProfile, (req, res) => {
+router.post('/:id/memory', requireOwnedProfile, async (req, res) => {
   const schema = z.object({ note: z.string().trim().min(2, 'Write a short note to remember.').max(200) });
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid note.' });
+    return res.status(400).json({ error: 'Invalid note.' });
   }
-  const db = getDb();
+  const store = getStore();
   const memId = `mem_${crypto.randomUUID().slice(0, 12)}`;
-  db.prepare('INSERT INTO memories (id, profile_id, note, source, created_at) VALUES (?, ?, ?, ?, ?)').run(
-    memId,
-    req.profileRow.id,
-    parsed.data.note,
-    'manual',
-    new Date().toISOString()
-  );
-  const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.profileRow.id);
-  return res.status(201).json({ profile: hydrateProfile(updated, db) });
+  await store.createMemory({
+    id: memId,
+    profile_id: req.profileRow.id,
+    note: parsed.data.note,
+    source: 'manual',
+    created_at: new Date().toISOString(),
+  });
+  const updated = await store.getProfileById(req.profileRow.id);
+  return res.status(201).json({ profile: await hydrateProfile(updated) });
 });
 
-router.delete('/:id/memory/:memId', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  db.prepare('DELETE FROM memories WHERE id = ? AND profile_id = ?').run(req.params.memId, req.profileRow.id);
-  const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.profileRow.id);
-  return res.json({ profile: hydrateProfile(updated, db) });
+router.delete('/:id/memory/:memId', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  await store.deleteMemory(req.params.memId, req.profileRow.id);
+  const updated = await store.getProfileById(req.profileRow.id);
+  return res.json({ profile: await hydrateProfile(updated) });
 });
 
-router.post('/:id/memory/reset', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  db.prepare('UPDATE profiles SET learned_likes_json = ?, learned_dislikes_json = ?, updated_at = ? WHERE id = ?').run(
-    '{}',
-    '{}',
-    new Date().toISOString(),
-    req.profileRow.id
-  );
-  const updated = db.prepare('SELECT * FROM profiles WHERE id = ?').get(req.profileRow.id);
-  return res.json({ profile: hydrateProfile(updated, db) });
+router.post('/:id/memory/reset', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  await store.updateProfile(req.profileRow.id, req.user.id, {
+    learned_likes_json: '{}',
+    learned_dislikes_json: '{}',
+  });
+  const updated = await store.getProfileById(req.profileRow.id);
+  return res.json({ profile: await hydrateProfile(updated) });
 });
 
-router.delete('/:id', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  const garments = db.prepare('SELECT image_path FROM garments WHERE profile_id = ?').all(req.profileRow.id);
+router.delete('/:id', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const garments = await store.getGarments(req.profileRow.id);
   for (const g of garments) {
-    safeDeleteUpload(g.image_path, config.uploadsDir);
+    if (g.image_public_id) {
+      await deleteFromCloudinary(g.image_public_id);
+    } else if (g.image_path && g.image_path.startsWith('/uploads/')) {
+      safeDeleteUpload(g.image_path, config.uploadsDir);
+    }
   }
-  safeDeleteUpload(req.profileRow.photo_path, config.uploadsDir);
-  db.prepare('DELETE FROM profiles WHERE id = ? AND user_id = ?').run(req.profileRow.id, req.user.id);
+  if (req.profileRow.photo_public_id) {
+    await deleteFromCloudinary(req.profileRow.photo_public_id);
+  } else if (req.profileRow.photo_path?.startsWith('/uploads/')) {
+    safeDeleteUpload(req.profileRow.photo_path, config.uploadsDir);
+  }
+  await store.deleteProfile(req.profileRow.id, req.user.id);
   return res.json({ ok: true });
 });
 

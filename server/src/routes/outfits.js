@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, formatGarment, formatProfile, safeJsonParse } from '../db.js';
+import { getStore, formatGarment, formatProfile, safeJsonParse } from '../store/index.js';
 import { requireAuth, requireOwnedProfile } from '../auth.js';
 import { getForecastForProfile } from '../services/weather.js';
 import { generateOutfits, learnFromFeedback } from '../services/stylistEngine.js';
@@ -63,9 +63,8 @@ function matchShoeForPant(cleanShoes, pant, pinnedIds = [], prevIds = [], forceC
   return scored[0].sh;
 }
 
-function formatTomorrowResponse(row, db) {
-  const allRows = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(row.profile_id);
-  const byId = new Map(allRows.map((r) => [r.id, formatGarment(r)]));
+function formatTomorrowResponse(row, garmentsMap) {
+  const byId = garmentsMap;
   const gIds = safeJsonParse(row.garment_ids_json, []);
   const garments = gIds.map((id) => byId.get(id)).filter(Boolean);
   const shirt = garments.find((g) => isTopOrTshirt(g.category)) || null;
@@ -78,7 +77,7 @@ function formatTomorrowResponse(row, db) {
     id: row.id,
     date: row.outfit_date,
     weekday: getWeekdayLabel(row.outfit_date),
-    status: row.status, // 'suggested' | 'saved'
+    status: row.status,
     shirt,
     pant,
     shoe,
@@ -90,13 +89,11 @@ function formatTomorrowResponse(row, db) {
   };
 }
 
-function ensureTomorrowOutfitRow(profileRow, db) {
+async function ensureTomorrowOutfitRow(profileRow, store) {
   const tDate = tomorrowDateStr();
-  let existing = db
-    .prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?')
-    .get(profileRow.id, tDate);
+  let existing = await store.getDailyOutfit(profileRow.id, tDate);
 
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(profileRow.id).map(formatGarment);
+  const garments = (await store.getGarments(profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
   const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
   const cleanTops = garments.filter((g) => isTopOrTshirt(g.category) && g.status === 'clean');
@@ -113,21 +110,14 @@ function ensureTomorrowOutfitRow(profileRow, db) {
         const matched = matchShoeForPant(cleanShoes, pant, [], [], isCasualOutfitDay(tDate) || shirt?.category === 'tshirt');
         const nextIds = [shirt.id, pant.id, matched.id];
         const nextRat = `${existing.rationale.replace(/\.$/, '')} Paired with ${matched.name}.`;
-        db.prepare('UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, updated_at = ? WHERE id = ?').run(
-          JSON.stringify(nextIds),
-          nextRat,
-          new Date().toISOString(),
-          existing.id
-        );
-        return db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id);
+        await store.updateDailyOutfit(existing.id, { garment_ids_json: JSON.stringify(nextIds), rationale: nextRat, updated_at: new Date().toISOString() });
+        return await store.getDailyOutfitById(existing.id);
       }
       return existing;
     }
   }
 
-  const todayRow = db
-    .prepare('SELECT garment_ids_json FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?')
-    .get(profileRow.id, todayDateStr());
+  const todayRow = await store.getDailyOutfit(profileRow.id, todayDateStr());
   const todayIds = todayRow ? safeJsonParse(todayRow.garment_ids_json, []) : [];
 
   const pick = pickTomorrowPair({ garments, todayIds, randomize: false, targetDate: tDate });
@@ -135,33 +125,45 @@ function ensureTomorrowOutfitRow(profileRow, db) {
   const id = `day_${profileRow.id}_${tDate}`;
 
   if (existing) {
-    db.prepare(
-      `UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, missing_items_json = ?, status = 'suggested', updated_at = ?
-       WHERE id = ?`
-    ).run(JSON.stringify(pick.garmentIds), pick.rationale, JSON.stringify(pick.missing || []), now, existing.id);
-    return db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id);
+    await store.updateDailyOutfit(existing.id, {
+      garment_ids_json: JSON.stringify(pick.garmentIds),
+      rationale: pick.rationale,
+      missing_items_json: JSON.stringify(pick.missing || []),
+      status: 'suggested',
+      updated_at: now,
+    });
+    return await store.getDailyOutfitById(existing.id);
   }
 
-  db.prepare(
-    `INSERT INTO daily_outfits (
-      id, profile_id, outfit_date, garment_ids_json, pinned_ids_json, occasions_json,
-      weather_summary, weather_temp_min, weather_temp_max, weather_is_wet,
-      rationale, missing_items_json, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '[]', '[]', '', NULL, NULL, 0, ?, ?, 'suggested', ?, ?)`
-  ).run(id, profileRow.id, tDate, JSON.stringify(pick.garmentIds), pick.rationale, JSON.stringify(pick.missing || []), now, now);
+  await store.createOrUpdateDailyOutfit({
+    id,
+    profile_id: profileRow.id,
+    outfit_date: tDate,
+    garment_ids_json: JSON.stringify(pick.garmentIds),
+    pinned_ids_json: '[]',
+    occasions_json: '[]',
+    weather_summary: '',
+    weather_temp_min: null,
+    weather_temp_max: null,
+    weather_is_wet: 0,
+    rationale: pick.rationale,
+    missing_items_json: JSON.stringify(pick.missing || []),
+    status: 'suggested',
+    created_at: now,
+    updated_at: now,
+  });
 
-  return db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(id);
+  return await store.getDailyOutfitById(id);
 }
 
-function hydrateDailyOutfit(row, db) {
+function hydrateDailyOutfit(row, garmentsMap) {
   if (!row) return null;
+  const byId = garmentsMap;
   const gIds = safeJsonParse(row.garment_ids_json, []);
   const pinnedIds = safeJsonParse(row.pinned_ids_json, []);
   const occasions = safeJsonParse(row.occasions_json, []);
   const missingItems = safeJsonParse(row.missing_items_json, []);
 
-  const allRows = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(row.profile_id);
-  const byId = new Map(allRows.map((r) => [r.id, formatGarment(r)]));
   const garments = gIds.map((id) => byId.get(id)).filter(Boolean);
 
   return {
@@ -184,13 +186,11 @@ function hydrateDailyOutfit(row, db) {
   };
 }
 
-async function ensureTodayOutfit(profileRow, db) {
+async function ensureTodayOutfit(profileRow, store) {
   const dateStr = todayDateStr();
-  let existing = db
-    .prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?')
-    .get(profileRow.id, dateStr);
+  let existing = await store.getDailyOutfit(profileRow.id, dateStr);
 
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(profileRow.id).map(formatGarment);
+  const garments = (await store.getGarments(profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
 
   // Return existing row only if it contains valid garments, obeys the Thursday-only Jean rule, and attaches matching shoe
@@ -212,13 +212,8 @@ async function ensureTodayOutfit(profileRow, db) {
           const matched = matchShoeForPant(cleanShoes, savedPant, [], [], isCasualOutfitDay(dateStr) || savedTop?.category === 'tshirt');
           const nextIds = [...savedIds, matched.id];
           const nextRat = `${String(existing.rationale || '').replace(/\.$/, '')} Paired with ${matched.name}.`;
-          db.prepare('UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, updated_at = ? WHERE id = ?').run(
-            JSON.stringify(nextIds),
-            nextRat,
-            new Date().toISOString(),
-            existing.id
-          );
-          return db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id);
+          await store.updateDailyOutfit(existing.id, { garment_ids_json: JSON.stringify(nextIds), rationale: nextRat, updated_at: new Date().toISOString() });
+          return await store.getDailyOutfitById(existing.id);
         }
         return existing;
       }
@@ -227,7 +222,7 @@ async function ensureTodayOutfit(profileRow, db) {
 
   const profile = formatProfile(profileRow);
   const weather = await getForecastForProfile(profile);
-  const memories = db.prepare('SELECT note FROM memories WHERE profile_id = ?').all(profileRow.id);
+  const memories = await store.getMemories(profileRow.id);
   const occasions = profile.calendar?.hints || [];
 
   const picks = generateOutfits({
@@ -255,81 +250,41 @@ async function ensureTodayOutfit(profileRow, db) {
   const id = `day_${profileRow.id}_${dateStr}`;
 
   if (existing) {
-    db.prepare(
-      `UPDATE daily_outfits SET
-        garment_ids_json = ?, rationale = ?, missing_items_json = ?,
-        weather_summary = ?, weather_temp_min = ?, weather_temp_max = ?, weather_is_wet = ?,
-        status = 'suggested', updated_at = ?
-       WHERE id = ?`
-    ).run(
-      JSON.stringify(pick.garmentIds),
-      pick.rationale,
-      JSON.stringify(pick.missingItems || []),
-      weather.summary,
-      weather.tempMin,
-      weather.tempMax,
-      weather.isWet ? 1 : 0,
-      now,
-      existing.id
-    );
-    return db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id);
+    await store.updateDailyOutfit(existing.id, {
+      garment_ids_json: JSON.stringify(pick.garmentIds),
+      rationale: pick.rationale,
+      missing_items_json: JSON.stringify(pick.missingItems || []),
+      weather_summary: weather.summary,
+      weather_temp_min: weather.tempMin,
+      weather_temp_max: weather.tempMax,
+      weather_is_wet: weather.isWet ? 1 : 0,
+      status: 'suggested',
+      updated_at: now,
+    });
+    return await store.getDailyOutfitById(existing.id);
   }
 
-  db.prepare(
-    `INSERT INTO daily_outfits (
-      id, profile_id, outfit_date, garment_ids_json, pinned_ids_json, occasions_json,
-      weather_summary, weather_temp_min, weather_temp_max, weather_is_wet,
-      rationale, missing_items_json, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, 'suggested', ?, ?)`
-  ).run(
+  await store.createOrUpdateDailyOutfit({
     id,
-    profileRow.id,
-    dateStr,
-    JSON.stringify(pick.garmentIds),
-    JSON.stringify(occasions),
-    weather.summary,
-    weather.tempMin,
-    weather.tempMax,
-    weather.isWet ? 1 : 0,
-    pick.rationale,
-    JSON.stringify(pick.missingItems || []),
-    now,
-    now
-  );
+    profile_id: profileRow.id,
+    outfit_date: dateStr,
+    garment_ids_json: JSON.stringify(pick.garmentIds),
+    pinned_ids_json: '[]',
+    occasions_json: JSON.stringify(occasions),
+    weather_summary: weather.summary,
+    weather_temp_min: weather.tempMin,
+    weather_temp_max: weather.tempMax,
+    weather_is_wet: weather.isWet ? 1 : 0,
+    rationale: pick.rationale,
+    missing_items_json: JSON.stringify(pick.missingItems || []),
+    status: 'suggested',
+    created_at: now,
+    updated_at: now,
+  });
 
-  existing = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(id);
+  existing = await store.getDailyOutfitById(id);
   return existing;
 }
-
-router.get('/:id/today', requireOwnedProfile, async (req, res) => {
-  const db = getDb();
-  const row = await ensureTodayOutfit(req.profileRow, db);
-  const outfit = hydrateDailyOutfit(row, db);
-  const profile = formatProfile(req.profileRow);
-  const weather = await getForecastForProfile(profile);
-  // Keep live weather summary fresh if today's row exists
-  if (weather.summary && weather.summary !== row.weather_summary) {
-    db.prepare(
-      'UPDATE daily_outfits SET weather_summary = ?, weather_temp_min = ?, weather_temp_max = ?, weather_is_wet = ? WHERE id = ?'
-    ).run(weather.summary, weather.tempMin, weather.tempMax, weather.isWet ? 1 : 0, row.id);
-  }
-  outfit.weather = {
-    summary: weather.summary,
-    tempMin: weather.tempMin,
-    tempMax: weather.tempMax,
-    isWet: weather.isWet,
-    live: Boolean(weather.live),
-    stale: Boolean(weather.stale),
-    source: weather.source || 'open-meteo',
-    fetchedAt: weather.fetchedAt || null,
-    day_splits: weather.day_splits || null,
-    hotAfternoon: Boolean(weather.hotAfternoon),
-    tempSwing: Boolean(weather.tempSwing),
-    morningRain: Boolean(weather.morningRain),
-    eveningCommuteRain: Boolean(weather.eveningCommuteRain),
-  };
-  return res.json({ outfit, weather });
-});
 
 function addDaysToDateStr(dateStr, offsetDays) {
   const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || ''));
@@ -368,7 +323,7 @@ function formatCalendarDayEntry(dateStr, row, byId, todayStr) {
       : ordered.length > 0
         ? (isCasual ? 'Casual' : 'Formal')
         : (isCasualOutfitDay(dateStr) ? 'Casual' : 'Formal'),
-    status: isHoliday ? 'holiday' : (row && ordered.length > 0 ? row.status : 'empty'), // holiday | empty | suggested | saved | worn
+    status: isHoliday ? 'holiday' : (row && ordered.length > 0 ? row.status : 'empty'),
     top,
     pant,
     shoe,
@@ -384,8 +339,43 @@ function getDateRangeStrings(startStr, count) {
   return list;
 }
 
-router.get('/:id/calendar/plan', requireOwnedProfile, (req, res) => {
-  const db = getDb();
+router.get('/:id/today', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const row = await ensureTodayOutfit(req.profileRow, store);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  const outfit = hydrateDailyOutfit(row, byId);
+  const profile = formatProfile(req.profileRow);
+  const weather = await getForecastForProfile(profile);
+  // Keep live weather summary fresh if today's row exists
+  if (weather.summary && weather.summary !== row.weather_summary) {
+    await store.updateDailyOutfit(row.id, {
+      weather_summary: weather.summary,
+      weather_temp_min: weather.tempMin,
+      weather_temp_max: weather.tempMax,
+      weather_is_wet: weather.isWet ? 1 : 0,
+    });
+  }
+  outfit.weather = {
+    summary: weather.summary,
+    tempMin: weather.tempMin,
+    tempMax: weather.tempMax,
+    isWet: weather.isWet,
+    live: Boolean(weather.live),
+    stale: Boolean(weather.stale),
+    source: weather.source || 'open-meteo',
+    fetchedAt: weather.fetchedAt || null,
+    day_splits: weather.day_splits || null,
+    hotAfternoon: Boolean(weather.hotAfternoon),
+    tempSwing: Boolean(weather.tempSwing),
+    morningRain: Boolean(weather.morningRain),
+    eveningCommuteRain: Boolean(weather.eveningCommuteRain),
+  };
+  return res.json({ outfit, weather });
+});
+
+router.get('/:id/calendar/plan', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
   const todayStr = todayDateStr();
   const rawStart = String(req.query.start || todayStr);
   const start = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : todayStr;
@@ -394,15 +384,11 @@ router.get('/:id/calendar/plan', requireOwnedProfile, (req, res) => {
   const dates = getDateRangeStrings(start, count);
   const end = dates[dates.length - 1];
 
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
-  const rows = db
-    .prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date >= ? AND outfit_date <= ?')
-    .all(req.profileRow.id, start, end);
+  const rows = await store.getDailyOutfits(req.profileRow.id, start, end);
   const rowByDate = new Map(rows.map((r) => [r.outfit_date, r]));
-  const aiConn = db
-    .prepare('SELECT model, status FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-    .get(req.profileRow.id, 'gemini', 'connected');
+  const aiConn = await store.getAiConnection(req.profileRow.id, 'gemini');
 
   const days = dates.map((d) => formatCalendarDayEntry(d, rowByDate.get(d) || null, byId, todayStr));
   return res.json({
@@ -416,6 +402,7 @@ router.get('/:id/calendar/plan', requireOwnedProfile, (req, res) => {
 });
 
 router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
   const schema = z.object({
     start: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     days: z.number().int().min(1).max(42).optional(),
@@ -424,7 +411,6 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
   const parsed = schema.safeParse(req.body || {});
   if (!parsed.success) return res.status(400).json({ error: 'Invalid calendar auto-fill options.' });
 
-  const db = getDb();
   const todayStr = todayDateStr();
   const start = parsed.data.start || todayStr;
   const count = parsed.data.days || 7;
@@ -434,7 +420,7 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
 
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
   const cleanGarments = garments.filter((g) => g.status === 'clean');
   const cleanTops = cleanGarments.filter((g) => isTopOrTshirt(g.category));
@@ -445,9 +431,11 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
     return res.status(400).json({ error: 'Add at least one clean Shirt/T-Shirt and Pant in Closet first.' });
   }
 
-  const existingRows = db
-    .prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date >= ? AND outfit_date <= ?')
-    .all(req.profileRow.id, addDaysToDateStr(start, -1), addDaysToDateStr(end, 1));
+  const existingRows = await store.getDailyOutfits(
+    req.profileRow.id,
+    addDaysToDateStr(start, -1),
+    addDaysToDateStr(end, 1)
+  );
   const rowByDate = new Map(existingRows.map((r) => [r.outfit_date, r]));
 
   // Skip Sunday holidays and only fill unlocked upcoming days (or overwrite when requested)
@@ -463,9 +451,7 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
   // Batch Gemini plan for up to 7 upcoming target days in one fast call when connected
   let aiPlanMap = {};
   let aiModel = null;
-  const conn = db
-    .prepare('SELECT api_key_enc, model FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-    .get(req.profileRow.id, 'gemini', 'connected');
+  const conn = await store.getAiConnection(req.profileRow.id, 'gemini');
   if (conn && targetDates.length > 0) {
     const apiKey = decryptSecret(conn.api_key_enc);
     if (apiKey) {
@@ -489,7 +475,7 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
   }
 
   const now = new Date().toISOString();
-  const memories = db.prepare('SELECT note FROM memories WHERE profile_id = ?').all(req.profileRow.id);
+  const memories = await store.getMemories(req.profileRow.id);
   let prevDayIds = (() => {
     const beforeRow = rowByDate.get(addDaysToDateStr(start, -1));
     return beforeRow ? safeJsonParse(beforeRow.garment_ids_json, []) : [];
@@ -555,22 +541,38 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
     if (finalIds.length === 0) continue;
 
     if (existing) {
-      db.prepare(
-        `UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, missing_items_json = '[]',
-         weather_summary = ?, weather_temp_min = ?, weather_temp_max = ?, weather_is_wet = ?,
-         status = 'suggested', updated_at = ? WHERE id = ?`
-      ).run(JSON.stringify(finalIds), finalRationale, weather.summary, weather.tempMin, weather.tempMax, weather.isWet ? 1 : 0, now, existing.id);
-      rowByDate.set(dateStr, db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id));
+      await store.updateDailyOutfit(existing.id, {
+        garment_ids_json: JSON.stringify(finalIds),
+        rationale: finalRationale,
+        missing_items_json: '[]',
+        weather_summary: weather.summary,
+        weather_temp_min: weather.tempMin,
+        weather_temp_max: weather.tempMax,
+        weather_is_wet: weather.isWet ? 1 : 0,
+        status: 'suggested',
+        updated_at: now,
+      });
+      rowByDate.set(dateStr, await store.getDailyOutfitById(existing.id));
     } else {
       const id = `day_${req.profileRow.id}_${dateStr}`;
-      db.prepare(
-        `INSERT INTO daily_outfits (
-          id, profile_id, outfit_date, garment_ids_json, pinned_ids_json, occasions_json,
-          weather_summary, weather_temp_min, weather_temp_max, weather_is_wet,
-          rationale, missing_items_json, status, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, '[]', 'suggested', ?, ?)`
-      ).run(id, req.profileRow.id, dateStr, JSON.stringify(finalIds), weather.summary, weather.tempMin, weather.tempMax, weather.isWet ? 1 : 0, finalRationale, now, now);
-      rowByDate.set(dateStr, db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(id));
+      await store.createOrUpdateDailyOutfit({
+        id,
+        profile_id: req.profileRow.id,
+        outfit_date: dateStr,
+        garment_ids_json: JSON.stringify(finalIds),
+        pinned_ids_json: '[]',
+        occasions_json: '[]',
+        weather_summary: weather.summary,
+        weather_temp_min: weather.tempMin,
+        weather_temp_max: weather.tempMax,
+        weather_is_wet: weather.isWet ? 1 : 0,
+        rationale: finalRationale,
+        missing_items_json: '[]',
+        status: 'suggested',
+        created_at: now,
+        updated_at: now,
+      });
+      rowByDate.set(dateStr, await store.getDailyOutfitById(id));
     }
     prevDayIds = finalIds;
     const chosenShoeId = finalIds.find((gid) => cleanShoes.some((sh) => sh.id === gid));
@@ -591,18 +593,18 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
 });
 
 router.post('/:id/calendar/plan/:date/shuffle', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
   const dateStr = req.params.date;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     return res.status(400).json({ error: 'Invalid date format (use YYYY-MM-DD).' });
   }
-  const db = getDb();
   const todayStr = todayDateStr();
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
-  const existing = db.prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?').get(req.profileRow.id, dateStr);
-  const prevRow = db.prepare('SELECT garment_ids_json FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?').get(req.profileRow.id, addDaysToDateStr(dateStr, -1));
+  const existing = await store.getDailyOutfit(req.profileRow.id, dateStr);
+  const prevRow = await store.getDailyOutfit(req.profileRow.id, addDaysToDateStr(dateStr, -1));
   const curIds = existing ? safeJsonParse(existing.garment_ids_json, []) : [];
   const prevIds = prevRow ? safeJsonParse(prevRow.garment_ids_json, []) : [];
   const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
@@ -622,119 +624,61 @@ router.post('/:id/calendar/plan/:date/shuffle', requireOwnedProfile, async (req,
 
   const now = new Date().toISOString();
   if (existing) {
-    db.prepare(
-      `UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, missing_items_json = '[]', status = 'suggested', updated_at = ? WHERE id = ?`
-    ).run(JSON.stringify(pair.garmentIds), pair.rationale, now, existing.id);
+    await store.updateDailyOutfit(existing.id, {
+      garment_ids_json: JSON.stringify(pair.garmentIds),
+      rationale: pair.rationale,
+      missing_items_json: '[]',
+      status: 'suggested',
+      updated_at: now,
+    });
   } else {
-    db.prepare(
-      `INSERT INTO daily_outfits (
-        id, profile_id, outfit_date, garment_ids_json, pinned_ids_json, occasions_json,
-        weather_summary, weather_temp_min, weather_temp_max, weather_is_wet,
-        rationale, missing_items_json, status, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, '[]', '[]', ?, ?, ?, ?, ?, '[]', 'suggested', ?, ?)`
-    ).run(`day_${req.profileRow.id}_${dateStr}`, req.profileRow.id, dateStr, JSON.stringify(pair.garmentIds), weather.summary, weather.tempMin, weather.tempMax, weather.isWet ? 1 : 0, pair.rationale, now, now);
+    await store.createOrUpdateDailyOutfit({
+      id: `day_${req.profileRow.id}_${dateStr}`,
+      profile_id: req.profileRow.id,
+      outfit_date: dateStr,
+      garment_ids_json: JSON.stringify(pair.garmentIds),
+      pinned_ids_json: '[]',
+      occasions_json: '[]',
+      weather_summary: weather.summary,
+      weather_temp_min: weather.tempMin,
+      weather_temp_max: weather.tempMax,
+      weather_is_wet: weather.isWet ? 1 : 0,
+      rationale: pair.rationale,
+      missing_items_json: '[]',
+      status: 'suggested',
+      created_at: now,
+      updated_at: now,
+    });
   }
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?').get(req.profileRow.id, dateStr);
+  const updated = await store.getDailyOutfit(req.profileRow.id, dateStr);
   return res.json({ day: formatCalendarDayEntry(dateStr, updated, byId, todayStr) });
 });
 
-router.post('/:id/calendar/plan/:date/save', requireOwnedProfile, (req, res) => {
+router.post('/:id/calendar/plan/:date/save', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
   const dateStr = req.params.date;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     return res.status(400).json({ error: 'Invalid date format (use YYYY-MM-DD).' });
   }
-  const db = getDb();
   const todayStr = todayDateStr();
-  const existing = db.prepare('SELECT * FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?').get(req.profileRow.id, dateStr);
+  const existing = await store.getDailyOutfit(req.profileRow.id, dateStr);
   if (!existing) {
     return res.status(404).json({ error: 'No outfit planned for this date yet. Shuffle or auto-fill first.' });
   }
   const nextStatus = req.body?.locked === false ? 'suggested' : 'saved';
-  db.prepare('UPDATE daily_outfits SET status = ?, updated_at = ? WHERE id = ?').run(nextStatus, new Date().toISOString(), existing.id);
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(existing.id);
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
+  await store.updateDailyOutfit(existing.id, { status: nextStatus, updated_at: new Date().toISOString() });
+  const updated = await store.getDailyOutfitById(existing.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
   return res.json({ day: formatCalendarDayEntry(dateStr, updated, byId, todayStr) });
 });
 
-router.get('/:id/tomorrow', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  const row = ensureTomorrowOutfitRow(req.profileRow, db);
-  return res.json({ tomorrow: formatTomorrowResponse(row, db) });
-});
-
-const recentTomorrowShoes = new Map();
-function recordRecentTomorrowShoe(profileId, ids = [], cleanShoes = []) {
-  const shoeId = ids.find((id) => cleanShoes.some((sh) => sh.id === id));
-  if (!shoeId) return recentTomorrowShoes.get(profileId) || [];
-  const next = [...(recentTomorrowShoes.get(profileId) || []), shoeId].slice(-8);
-  recentTomorrowShoes.set(profileId, next);
-  return next;
-}
-
-router.post('/:id/tomorrow/shuffle', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  const currentRow = ensureTomorrowOutfitRow(req.profileRow, db);
-  const currentIds = safeJsonParse(currentRow.garment_ids_json, []);
-  const todayRow = db
-    .prepare('SELECT garment_ids_json FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?')
-    .get(req.profileRow.id, todayDateStr());
-  const todayIds = todayRow ? safeJsonParse(todayRow.garment_ids_json, []) : [];
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
-  const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
-  const recentShoeIds = recordRecentTomorrowShoe(req.profileRow.id, currentIds, cleanShoes);
-
-  const pick = pickTomorrowPair({
-    garments,
-    todayIds,
-    excludePairIds: currentIds,
-    recentShoeIds,
-    randomize: true,
-    targetDate: currentRow.outfit_date,
-  });
-  recordRecentTomorrowShoe(req.profileRow.id, pick.garmentIds, cleanShoes);
-
-  db.prepare(
-    `UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, missing_items_json = ?, status = 'suggested', updated_at = ?
-     WHERE id = ?`
-  ).run(
-    JSON.stringify(pick.garmentIds),
-    pick.rationale,
-    JSON.stringify(pick.missing || []),
-    new Date().toISOString(),
-    currentRow.id
-  );
-
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(currentRow.id);
-  return res.json({ tomorrow: formatTomorrowResponse(updated, db) });
-});
-
-router.post('/:id/tomorrow/save', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  const currentRow = ensureTomorrowOutfitRow(req.profileRow, db);
-  const requestedIds = Array.isArray(req.body?.garmentIds) ? req.body.garmentIds.filter(Boolean) : [];
-  const finalIds = requestedIds.length >= 2 && requestedIds.length <= 3 ? requestedIds : safeJsonParse(currentRow.garment_ids_json, []);
-  if (finalIds.length < 2) {
-    return res.status(400).json({ error: 'Pick a clean shirt and pant first.' });
-  }
-
-  // Ensure selected pieces belong to this profile and are clean
-  const placeholders = finalIds.map(() => '?').join(', ');
-  const rows = db
-    .prepare(`SELECT id, category, status FROM garments WHERE profile_id = ? AND id IN (${placeholders})`)
-    .all(req.profileRow.id, ...finalIds);
-  if (rows.length !== finalIds.length || rows.some((r) => r.status !== 'clean')) {
-    return res.status(400).json({ error: 'All picked pieces must be Clean & ready in your Closet.' });
-  }
-
-  db.prepare(`UPDATE daily_outfits SET garment_ids_json = ?, status = 'saved', updated_at = ? WHERE id = ?`).run(
-    JSON.stringify(finalIds),
-    new Date().toISOString(),
-    currentRow.id
-  );
-
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(currentRow.id);
-  return res.json({ tomorrow: formatTomorrowResponse(updated, db) });
+router.get('/:id/tomorrow', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const row = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ tomorrow: formatTomorrowResponse(row, byId) });
 });
 
 // Short in-memory rolling history per profile so repeated "Another outfit" clicks cycle through the closet
@@ -748,13 +692,80 @@ function recordRecentCombo(profileId, ids) {
   return next;
 }
 
+const recentTomorrowShoes = new Map();
+function recordRecentTomorrowShoe(profileId, ids = [], cleanShoes = []) {
+  const shoeId = ids.find((id) => cleanShoes.some((sh) => sh.id === id));
+  if (!shoeId) return recentTomorrowShoes.get(profileId) || [];
+  const next = [...(recentTomorrowShoes.get(profileId) || []), shoeId].slice(-8);
+  recentTomorrowShoes.set(profileId, next);
+  return next;
+}
+
+router.post('/:id/tomorrow/shuffle', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const currentIds = safeJsonParse(currentRow.garment_ids_json, []);
+  const todayRow = await store.getDailyOutfit(req.profileRow.id, todayDateStr());
+  const todayIds = todayRow ? safeJsonParse(todayRow.garment_ids_json, []) : [];
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
+  const recentShoeIds = recordRecentTomorrowShoe(req.profileRow.id, currentIds, cleanShoes);
+
+  const pick = pickTomorrowPair({
+    garments,
+    todayIds,
+    excludePairIds: currentIds,
+    recentShoeIds,
+    randomize: true,
+    targetDate: currentRow.outfit_date,
+  });
+  recordRecentTomorrowShoe(req.profileRow.id, pick.garmentIds, cleanShoes);
+
+  await store.updateDailyOutfit(currentRow.id, {
+    garment_ids_json: JSON.stringify(pick.garmentIds),
+    rationale: pick.rationale,
+    missing_items_json: JSON.stringify(pick.missing || []),
+    status: 'suggested',
+    updated_at: new Date().toISOString(),
+  });
+
+  const updated = await store.getDailyOutfitById(currentRow.id);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ tomorrow: formatTomorrowResponse(updated, byId) });
+});
+
+router.post('/:id/tomorrow/save', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const requestedIds = Array.isArray(req.body?.garmentIds) ? req.body.garmentIds.filter(Boolean) : [];
+  const finalIds = requestedIds.length >= 2 && requestedIds.length <= 3 ? requestedIds : safeJsonParse(currentRow.garment_ids_json, []);
+  if (finalIds.length < 2) {
+    return res.status(400).json({ error: 'Pick a clean shirt and pant first.' });
+  }
+
+  // Ensure selected pieces belong to this profile and are clean
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  const rows = finalIds.map((gid) => byId.get(gid)).filter(Boolean);
+  if (rows.length !== finalIds.length || rows.some((r) => r.status !== 'clean')) {
+    return res.status(400).json({ error: 'All picked pieces must be Clean & ready in your Closet.' });
+  }
+
+  await store.updateDailyOutfit(currentRow.id, { garment_ids_json: JSON.stringify(finalIds), status: 'saved', updated_at: new Date().toISOString() });
+
+  const updated = await store.getDailyOutfitById(currentRow.id);
+  const garmentsMap = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ tomorrow: formatTomorrowResponse(updated, garmentsMap) });
+});
+
 router.post('/:id/today/regenerate', requireOwnedProfile, async (req, res) => {
-  const db = getDb();
-  const currentRow = await ensureTodayOutfit(req.profileRow, db);
+  const store = getStore();
+  const currentRow = await ensureTodayOutfit(req.profileRow, store);
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
-  const memories = db.prepare('SELECT note FROM memories WHERE profile_id = ?').all(req.profileRow.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  const memories = await store.getMemories(req.profileRow.id);
   const prevIds = safeJsonParse(currentRow.garment_ids_json, []);
   const excludeHistory = recordRecentCombo(req.profileRow.id, prevIds);
   const pinnedIds = safeJsonParse(currentRow.pinned_ids_json, []);
@@ -767,12 +778,9 @@ router.post('/:id/today/regenerate', requireOwnedProfile, async (req, res) => {
   const cleanShirts = filterTopsForDayRule(cleanShirtsAll, currentRow.outfit_date);
   const cleanPants = garments.filter((g) => g.status === 'clean' && ['bottom', 'pant', 'trousers'].includes(String(g.category || '').toLowerCase()));
   const cleanShoes = garments.filter((g) => g.status === 'clean' && g.category === 'shoes');
-  void getWeekdayNameForDate;
   const hasOnlyShirtPantShoes = !garments.some((g) => g.status === 'clean' && g.category === 'outer');
   if (hasOnlyShirtPantShoes && cleanShirts.length > 0 && cleanPants.length > 0) {
-    const conn = db
-      .prepare('SELECT api_key_enc, model FROM ai_connections WHERE profile_id = ? AND provider = ? AND status = ?')
-      .get(req.profileRow.id, 'gemini', 'connected');
+    const conn = await store.getAiConnection(req.profileRow.id, 'gemini');
     if (conn) {
       const apiKey = decryptSecret(conn.api_key_enc);
       if (apiKey) {
@@ -835,26 +843,20 @@ router.post('/:id/today/regenerate', requireOwnedProfile, async (req, res) => {
   }
   recordRecentCombo(req.profileRow.id, pick.garmentIds);
 
-  db.prepare(
-    `UPDATE daily_outfits SET
-      garment_ids_json = ?, rationale = ?, missing_items_json = ?,
-      weather_summary = ?, weather_temp_min = ?, weather_temp_max = ?, weather_is_wet = ?,
-      status = 'suggested', updated_at = ?
-     WHERE id = ?`
-  ).run(
-    JSON.stringify(pick.garmentIds),
-    pick.rationale,
-    JSON.stringify(pick.missingItems || []),
-    weather.summary,
-    weather.tempMin,
-    weather.tempMax,
-    weather.isWet ? 1 : 0,
-    new Date().toISOString(),
-    currentRow.id
-  );
+  await store.updateDailyOutfit(currentRow.id, {
+    garment_ids_json: JSON.stringify(pick.garmentIds),
+    rationale: pick.rationale,
+    missing_items_json: JSON.stringify(pick.missingItems || []),
+    weather_summary: weather.summary,
+    weather_temp_min: weather.tempMin,
+    weather_temp_max: weather.tempMax,
+    weather_is_wet: weather.isWet ? 1 : 0,
+    status: 'suggested',
+    updated_at: new Date().toISOString(),
+  });
 
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(currentRow.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, db), weather });
+  const updated = await store.getDailyOutfitById(currentRow.id);
+  return res.json({ outfit: hydrateDailyOutfit(updated, byId), weather });
 });
 
 router.post('/:id/today/pin', requireOwnedProfile, async (req, res) => {
@@ -862,19 +864,17 @@ router.post('/:id/today/pin', requireOwnedProfile, async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Garment ID required.' });
 
-  const db = getDb();
-  const row = await ensureTodayOutfit(req.profileRow, db);
+  const store = getStore();
+  const row = await ensureTodayOutfit(req.profileRow, store);
   const pinned = new Set(safeJsonParse(row.pinned_ids_json, []));
   if (pinned.has(parsed.data.garmentId)) pinned.delete(parsed.data.garmentId);
   else pinned.add(parsed.data.garmentId);
 
-  db.prepare('UPDATE daily_outfits SET pinned_ids_json = ?, updated_at = ? WHERE id = ?').run(
-    JSON.stringify(Array.from(pinned)),
-    new Date().toISOString(),
-    row.id
-  );
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(row.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, db) });
+  await store.updateDailyOutfit(row.id, { pinned_ids_json: JSON.stringify(Array.from(pinned)), updated_at: new Date().toISOString() });
+  const updated = await store.getDailyOutfitById(row.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ outfit: hydrateDailyOutfit(updated, byId) });
 });
 
 router.post('/:id/today/occasions', requireOwnedProfile, async (req, res) => {
@@ -882,20 +882,18 @@ router.post('/:id/today/occasions', requireOwnedProfile, async (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid occasions list.' });
 
-  const db = getDb();
-  const row = await ensureTodayOutfit(req.profileRow, db);
-  db.prepare('UPDATE daily_outfits SET occasions_json = ?, updated_at = ? WHERE id = ?').run(
-    JSON.stringify(parsed.data.occasions),
-    new Date().toISOString(),
-    row.id
-  );
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(row.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, db) });
+  const store = getStore();
+  const row = await ensureTodayOutfit(req.profileRow, store);
+  await store.updateDailyOutfit(row.id, { occasions_json: JSON.stringify(parsed.data.occasions), updated_at: new Date().toISOString() });
+  const updated = await store.getDailyOutfitById(row.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ outfit: hydrateDailyOutfit(updated, byId) });
 });
 
 router.post('/:id/today/wear', requireOwnedProfile, async (req, res) => {
-  const db = getDb();
-  const row = await ensureTodayOutfit(req.profileRow, db);
+  const store = getStore();
+  const row = await ensureTodayOutfit(req.profileRow, store);
   const now = new Date().toISOString();
   const gIds = safeJsonParse(row.garment_ids_json, []);
 
@@ -907,44 +905,37 @@ router.post('/:id/today/wear', requireOwnedProfile, async (req, res) => {
     : row.rationale;
 
   if (row.status !== 'worn' || overrideIds) {
-    const incWear = db.prepare(
-      'UPDATE garments SET wear_count = wear_count + 1, last_worn_at = ? WHERE id = ? AND profile_id = ?'
-    );
     for (const gid of finalIds) {
-      incWear.run(now, gid, req.profileRow.id);
+      await store.incrementGarmentWear(gid, req.profileRow.id, now);
     }
-    db.prepare(
-      'INSERT INTO wear_history (id, profile_id, outfit_date, garment_ids_json, occasion, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-    ).run(
-      `wh_${crypto.randomUUID().slice(0, 12)}`,
-      req.profileRow.id,
-      row.outfit_date,
-      JSON.stringify(finalIds),
-      safeJsonParse(row.occasions_json, []).join(', '),
-      now
-    );
+    await store.createWearHistory({
+      id: `wh_${crypto.randomUUID().slice(0, 12)}`,
+      profile_id: req.profileRow.id,
+      outfit_date: row.outfit_date,
+      garment_ids_json: JSON.stringify(finalIds),
+      occasion: safeJsonParse(row.occasions_json, []).join(', '),
+      created_at: now,
+    });
   }
 
-  db.prepare(
-    `UPDATE daily_outfits SET garment_ids_json = ?, rationale = ?, status = 'worn', updated_at = ? WHERE id = ?`
-  ).run(JSON.stringify(finalIds), rationale, now, row.id);
-
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(row.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, db) });
+  await store.updateDailyOutfit(row.id, { garment_ids_json: JSON.stringify(finalIds), rationale, status: 'worn', updated_at: now });
+  const updated = await store.getDailyOutfitById(row.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ outfit: hydrateDailyOutfit(updated, byId) });
 });
 
 router.post('/:id/today/undo', requireOwnedProfile, async (req, res) => {
-  const db = getDb();
-  const row = await ensureTodayOutfit(req.profileRow, db);
-  db.prepare(`UPDATE daily_outfits SET status = 'suggested', updated_at = ? WHERE id = ?`).run(
-    new Date().toISOString(),
-    row.id
-  );
-  const updated = db.prepare('SELECT * FROM daily_outfits WHERE id = ?').get(row.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, db) });
+  const store = getStore();
+  const row = await ensureTodayOutfit(req.profileRow, store);
+  await store.updateDailyOutfit(row.id, { status: 'suggested', updated_at: new Date().toISOString() });
+  const updated = await store.getDailyOutfitById(row.id);
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const byId = new Map(garments.map((g) => [g.id, g]));
+  return res.json({ outfit: hydrateDailyOutfit(updated, byId) });
 });
 
-router.post('/:id/outfits/feedback', requireOwnedProfile, (req, res) => {
+router.post('/:id/outfits/feedback', requireOwnedProfile, async (req, res) => {
   const schema = z.object({
     garmentIds: z.array(z.string()).min(1),
     sentiment: z.enum(['like', 'dislike']),
@@ -954,31 +945,26 @@ router.post('/:id/outfits/feedback', requireOwnedProfile, (req, res) => {
   const parsed = schema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: 'Invalid feedback payload.' });
 
-  const db = getDb();
+  const store = getStore();
   const profile = formatProfile(req.profileRow);
-  const rows = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(req.profileRow.id).map(formatGarment);
-  const selected = rows.filter((g) => parsed.data.garmentIds.includes(g.id));
+  const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
+  const selected = garments.filter((g) => parsed.data.garmentIds.includes(g.id));
   const nextLearned = learnFromFeedback(profile.learned, selected, parsed.data.sentiment);
 
-  db.prepare(
-    'UPDATE profiles SET learned_likes_json = ?, learned_dislikes_json = ?, updated_at = ? WHERE id = ?'
-  ).run(
-    JSON.stringify(nextLearned.likes),
-    JSON.stringify(nextLearned.dislikes),
-    new Date().toISOString(),
-    req.profileRow.id
-  );
+  await store.updateProfile(req.profileRow.id, req.user.id, {
+    learned_likes_json: JSON.stringify(nextLearned.likes),
+    learned_dislikes_json: JSON.stringify(nextLearned.dislikes),
+  });
 
   // Persist feedback marker inside the stylist message outfit card if provided
   if (parsed.data.messageId && parsed.data.outfitIndex !== undefined) {
-    const msg = db
-      .prepare('SELECT id, outfits_json FROM stylist_messages WHERE id = ? AND profile_id = ?')
-      .get(parsed.data.messageId, req.profileRow.id);
+    const messages = await store.getStylistMessages(req.profileRow.id);
+    const msg = messages.find((m) => m.id === parsed.data.messageId);
     if (msg) {
       const list = safeJsonParse(msg.outfits_json, []);
       if (list[parsed.data.outfitIndex]) {
         list[parsed.data.outfitIndex].feedback = parsed.data.sentiment;
-        db.prepare('UPDATE stylist_messages SET outfits_json = ? WHERE id = ?').run(JSON.stringify(list), msg.id);
+        await store.updateStylistMessage(msg.id, { outfits_json: JSON.stringify(list) });
       }
     }
   }
@@ -986,24 +972,27 @@ router.post('/:id/outfits/feedback', requireOwnedProfile, (req, res) => {
   return res.json({ ok: true, learned: nextLearned });
 });
 
-router.post('/:id/tryon', requireOwnedProfile, (req, res) => {
+router.post('/:id/tryon', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
   const profile = formatProfile(req.profileRow);
   if (!profile.photoPath) {
     return res.status(400).json({ code: 'PHOTO_REQUIRED', error: 'Add a photo of yourself first in You.' });
   }
   const garmentIds = Array.isArray(req.body?.garmentIds) ? req.body.garmentIds.filter(Boolean) : [];
-  const db = getDb();
-  const allRows = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(profile.id).map(formatGarment);
+  const allRows = (await store.getGarments(profile.id)).map(formatGarment);
   const garments = allRows.filter((g) => garmentIds.includes(g.id));
   const renderId = `try_${crypto.randomUUID().slice(0, 12)}`;
-  const conn = db
-    .prepare('SELECT provider FROM ai_connections WHERE profile_id = ? AND status = ? LIMIT 1')
-    .get(profile.id, 'connected');
+  const conn = await store.getAiConnectionAny(profile.id);
   const mode = conn?.provider === 'openai' ? 'studio_composite_ready' : 'studio_preview';
 
-  db.prepare(
-    'INSERT INTO tryon_renders (id, profile_id, garment_ids_json, mode, image_path, created_at) VALUES (?, ?, ?, ?, ?, ?)'
-  ).run(renderId, profile.id, JSON.stringify(garments.map((g) => g.id)), mode, profile.photoPath, new Date().toISOString());
+  await store.createTryonRender({
+    id: renderId,
+    profile_id: profile.id,
+    garment_ids_json: JSON.stringify(garments.map((g) => g.id)),
+    mode,
+    image_path: profile.photoPath,
+    created_at: new Date().toISOString(),
+  });
 
   return res.json({
     tryon: {
@@ -1020,15 +1009,10 @@ router.post('/:id/tryon', requireOwnedProfile, (req, res) => {
   });
 });
 
-router.get('/:id/history', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  const rows = db
-    .prepare('SELECT * FROM wear_history WHERE profile_id = ? ORDER BY created_at DESC LIMIT 30')
-    .all(req.profileRow.id);
-  const allGarments = db
-    .prepare('SELECT * FROM garments WHERE profile_id = ?')
-    .all(req.profileRow.id)
-    .map(formatGarment);
+router.get('/:id/history', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  const rows = await store.getWearHistory(req.profileRow.id);
+  const allGarments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(allGarments.map((g) => [g.id, g]));
   return res.json({
     history: rows.map((r) => ({

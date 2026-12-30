@@ -214,6 +214,10 @@ export function initSchema(db) {
   if (!garmentCols.has('image_public_id')) {
     db.exec('ALTER TABLE garments ADD COLUMN image_public_id TEXT;');
   }
+  const profileCols = new Set(db.prepare('PRAGMA table_info(profiles)').all().map((c) => c.name));
+  if (!profileCols.has('photo_public_id')) {
+    db.exec('ALTER TABLE profiles ADD COLUMN photo_public_id TEXT;');
+  }
 }
 
 export function safeJsonParse(str, fallback) {

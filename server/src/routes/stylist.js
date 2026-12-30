@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
-import { getDb, formatGarment, formatProfile, safeJsonParse } from '../db.js';
+import { getStore, formatGarment, formatProfile, safeJsonParse } from '../store/index.js';
 import { requireAuth, requireOwnedProfile } from '../auth.js';
 import { decryptSecret } from '../crypto.js';
 import { getForecastForProfile } from '../services/weather.js';
@@ -11,16 +11,12 @@ import { generateProviderAdvice } from '../services/aiProviders.js';
 const router = Router();
 router.use(requireAuth);
 
-function hydrateMessages(profileId, db) {
-  const allGarments = db
-    .prepare('SELECT * FROM garments WHERE profile_id = ?')
-    .all(profileId)
-    .map(formatGarment);
+async function hydrateMessages(profileId) {
+  const store = getStore();
+  const allGarments = (await store.getGarments(profileId)).map(formatGarment);
   const byId = new Map(allGarments.map((g) => [g.id, g]));
 
-  const rows = db
-    .prepare('SELECT * FROM stylist_messages WHERE profile_id = ? ORDER BY created_at ASC')
-    .all(profileId);
+  const rows = await store.getStylistMessages(profileId);
 
   return rows.map((r) => {
     const rawOutfits = safeJsonParse(r.outfits_json, []);
@@ -38,9 +34,8 @@ function hydrateMessages(profileId, db) {
   });
 }
 
-router.get('/:id/stylist', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  return res.json({ messages: hydrateMessages(req.profileRow.id, db) });
+router.get('/:id/stylist', requireOwnedProfile, async (req, res) => {
+  return res.json({ messages: await hydrateMessages(req.profileRow.id) });
 });
 
 router.post('/:id/stylist', requireOwnedProfile, async (req, res) => {
@@ -52,24 +47,27 @@ router.post('/:id/stylist', requireOwnedProfile, async (req, res) => {
     return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Message is required.' });
   }
 
-  const db = getDb();
+  const store = getStore();
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
-  const garments = db.prepare('SELECT * FROM garments WHERE profile_id = ?').all(profile.id).map(formatGarment);
-  const memories = db.prepare('SELECT note FROM memories WHERE profile_id = ?').all(profile.id);
+  const garments = (await store.getGarments(profile.id)).map(formatGarment);
+  const memories = await store.getMemories(profile.id);
   const todayStr = new Date();
   const localToday = `${todayStr.getFullYear()}-${String(todayStr.getMonth() + 1).padStart(2, '0')}-${String(todayStr.getDate()).padStart(2, '0')}`;
-  const todayRow = db
-    .prepare('SELECT occasions_json FROM daily_outfits WHERE profile_id = ? AND outfit_date = ?')
-    .get(profile.id, localToday);
+  const todayRow = await store.getDailyOutfit(profile.id, localToday);
   const occasions = todayRow ? safeJsonParse(todayRow.occasions_json, []) : [];
 
   const userMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
   const t1 = new Date().toISOString();
-  db.prepare(
-    `INSERT INTO stylist_messages (id, profile_id, role, content, outfits_json, missing_items_json, created_at)
-     VALUES (?, ?, 'user', ?, '[]', '[]', ?)`
-  ).run(userMsgId, profile.id, parsed.data.message, t1);
+  await store.createStylistMessage({
+    id: userMsgId,
+    profile_id: profile.id,
+    role: 'user',
+    content: parsed.data.message,
+    outfits_json: '[]',
+    missing_items_json: '[]',
+    created_at: t1,
+  });
 
   // Build structured outfit options from user's real closet first
   const localReply = buildStylistReply({
@@ -84,9 +82,7 @@ router.post('/:id/stylist', requireOwnedProfile, async (req, res) => {
   // If user connected an external AI provider key, enrich the stylist prose safely (never sending raw calendar event titles)
   let assistantText = localReply.content;
   let usedProvider = 'built-in';
-  const conn = db
-    .prepare('SELECT provider, api_key_enc, model FROM ai_connections WHERE profile_id = ? AND status = ? ORDER BY created_at DESC LIMIT 1')
-    .get(profile.id, 'connected');
+  const conn = await store.getAiConnectionAny(profile.id);
 
   if (conn) {
     const apiKey = decryptSecret(conn.api_key_enc);
@@ -130,27 +126,25 @@ router.post('/:id/stylist', requireOwnedProfile, async (req, res) => {
 
   const aiMsgId = `msg_${crypto.randomUUID().slice(0, 12)}`;
   const t2 = new Date(Date.now() + 5).toISOString();
-  db.prepare(
-    `INSERT INTO stylist_messages (id, profile_id, role, content, outfits_json, missing_items_json, created_at)
-     VALUES (?, ?, 'assistant', ?, ?, ?, ?)`
-  ).run(
-    aiMsgId,
-    profile.id,
-    assistantText,
-    JSON.stringify(localReply.outfits),
-    JSON.stringify(localReply.missingItems),
-    t2
-  );
+  await store.createStylistMessage({
+    id: aiMsgId,
+    profile_id: profile.id,
+    role: 'assistant',
+    content: assistantText,
+    outfits_json: JSON.stringify(localReply.outfits),
+    missing_items_json: JSON.stringify(localReply.missingItems),
+    created_at: t2,
+  });
 
   return res.json({
     provider: usedProvider,
-    messages: hydrateMessages(profile.id, db),
+    messages: await hydrateMessages(profile.id),
   });
 });
 
-router.delete('/:id/stylist', requireOwnedProfile, (req, res) => {
-  const db = getDb();
-  db.prepare('DELETE FROM stylist_messages WHERE profile_id = ?').run(req.profileRow.id);
+router.delete('/:id/stylist', requireOwnedProfile, async (req, res) => {
+  const store = getStore();
+  await store.deleteStylistMessages(req.profileRow.id);
   return res.json({ messages: [] });
 });
 

@@ -1,17 +1,16 @@
 import { config } from './config.js';
-import { getDb } from './db.js';
+import { getStore } from './store/index.js';
 import { hashToken, randomToken } from './crypto.js';
 
 export const SESSION_COOKIE = 'dayrack_session';
 
-export function createSession(userId, db = getDb()) {
+export async function createSession(userId) {
+  const store = getStore();
   const token = randomToken(32);
   const tokenHash = hashToken(token);
   const now = new Date();
   const expires = new Date(now.getTime() + config.sessionDays * 24 * 60 * 60 * 1000);
-  db.prepare(
-    'INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)'
-  ).run(tokenHash, userId, expires.toISOString(), now.toISOString());
+  await store.createSession({ token_hash: tokenHash, user_id: userId, expires_at: expires.toISOString(), created_at: now.toISOString() });
   return { token, expires };
 }
 
@@ -34,26 +33,18 @@ export function clearSessionCookie(res) {
   });
 }
 
-export function deleteSession(token, db = getDb()) {
+export async function deleteSession(token) {
   if (!token) return;
-  db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
+  const store = getStore();
+  await store.deleteSession(hashToken(token));
 }
 
-export function getUserFromRequest(req, db = getDb()) {
+export async function getUserFromRequest(req) {
+  const store = getStore();
   const token = req.cookies?.[SESSION_COOKIE];
   if (!token) return null;
-  const row = db
-    .prepare(
-      `SELECT u.id, u.email, u.is_demo, u.created_at, s.expires_at
-       FROM sessions s JOIN users u ON u.id = s.user_id
-       WHERE s.token_hash = ?`
-    )
-    .get(hashToken(token));
+  const row = await store.getUserFromSession(hashToken(token));
   if (!row) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(hashToken(token));
-    return null;
-  }
   return {
     id: row.id,
     email: row.email,
@@ -62,8 +53,8 @@ export function getUserFromRequest(req, db = getDb()) {
   };
 }
 
-export function requireAuth(req, res, next) {
-  const user = getUserFromRequest(req);
+export async function requireAuth(req, res, next) {
+  const user = await getUserFromRequest(req);
   if (!user) {
     return res.status(401).json({ error: 'Please sign in to continue.' });
   }
@@ -71,13 +62,11 @@ export function requireAuth(req, res, next) {
   return next();
 }
 
-export function requireOwnedProfile(req, res, next) {
+export async function requireOwnedProfile(req, res, next) {
   const profileId = req.params.id || req.params.profileId;
   if (!profileId) return res.status(400).json({ error: 'Profile ID is required.' });
-  const db = getDb();
-  const row = db
-    .prepare('SELECT * FROM profiles WHERE id = ? AND user_id = ?')
-    .get(profileId, req.user.id);
+  const store = getStore();
+  const row = await store.getProfile(profileId, req.user.id);
   if (!row) {
     return res.status(404).json({ error: 'Profile not found.' });
   }

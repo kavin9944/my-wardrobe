@@ -23,5 +23,13 @@ services:
         sync: false
       - key: CLOUDINARY_API_SECRET
         sync: false
+      - key: FIREBASE_CREDENTIALS_JSON
+        sync: false
+      - key: DB_BACKEND
+        value: auto
       - key: APK_DOWNLOAD_URL
+        sync: false
+      - key: ANDROID_APP_PACKAGE_NAME
+        value: com.mywardrobe.app
+      - key: ANDROID_APP_LINK_FINGERPRINT
         sync: false

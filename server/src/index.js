@@ -5,7 +5,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
 import { config } from './config.js';
-import { getDb } from './db.js';
+import { getStore, getBackend, resetStoreHandle } from './store/index.js';
 import { ensureDemoAccount, ensureDemoComfortSeed, ensureDemoFormalSeed } from './seed.js';
 import authRoutes from './routes/auth.js';
 import profileRoutes from './routes/profiles.js';
@@ -61,8 +61,16 @@ export function createApp() {
   app.use(express.json({ limit: '12mb' }));
 
   // Health check
-  app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'dayrack-api', timestamp: new Date().toISOString() });
+  app.get('/api/health', async (_req, res) => {
+    const backend = getBackend();
+    let images = 'local';
+    try {
+      const { isCloudinaryConfigured } = await import('./services/cloudinary.js');
+      if (isCloudinaryConfigured()) images = 'cloudinary';
+    } catch {
+      // ignore
+    }
+    res.json({ status: 'ok', service: 'dayrack-api', storage: backend, images, timestamp: new Date().toISOString() });
   });
 
   // Android APK status check (prevents frontend from triggering a broken 0.11 KB download when APK is not uploaded yet)
@@ -94,6 +102,23 @@ export function createApp() {
     return res.status(404).json({
       error: 'Android APK not uploaded yet. Place my-wardrobe.apk in server/downloads/ or set APK_DOWNLOAD_URL.',
     });
+  });
+
+  // Assetlinks for Android TWA / PWABuilder APK signature verification
+  app.get('/.well-known/assetlinks.json', async (_req, res) => {
+    const fingerprint = String(process.env.ANDROID_APP_LINK_FINGERPRINT || '').trim();
+    const packageName = String(process.env.ANDROID_APP_PACKAGE_NAME || 'com.mywardrobe.app').trim();
+    if (!fingerprint) {
+      return res.status(204).end();
+    }
+    res.json([{
+      relation: ['delegate_permission/common.handle_all_urls'],
+      target: {
+        namespace: 'android_app',
+        package_name: packageName,
+        sha256_cert_fingerprints: [fingerprint],
+      },
+    }]);
   });
 
   // Safe uploaded assets serving
@@ -160,18 +185,24 @@ export function createApp() {
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname.replace(/^\/([A-Za-z]:)/, '$1'));
 
 if (isMain) {
-  const db = getDb();
-  if (config.enableDemoAccount) {
-    ensureDemoAccount(db);
-    ensureDemoFormalSeed(db);
-    ensureDemoComfortSeed(db);
-  }
-  const app = createApp();
-  app.listen(config.port, '0.0.0.0', () => {
-    const lans = getLanAddresses(config.port);
-    console.log(`My Wardrobe server listening on http://localhost:${config.port}`);
-    if (lans.length > 0) {
-      console.log(`My Wardrobe LAN URL (same Wi-Fi): ${lans[0].baseUrl}`);
+  (async () => {
+    const store = getStore();
+    if (config.enableDemoAccount) {
+      const userId = await ensureDemoAccount(store);
+      await ensureDemoFormalSeed(store);
+      await ensureDemoComfortSeed(store);
+      console.log(`Demo account ensured: ${userId} (${getStore().backend} backend)`);
     }
+    const app = createApp();
+    app.listen(config.port, '0.0.0.0', () => {
+      const lans = getLanAddresses(config.port);
+      console.log(`My Wardrobe server listening on http://localhost:${config.port}`);
+      if (lans.length > 0) {
+        console.log(`My Wardrobe LAN URL (same Wi-Fi): ${lans[0].baseUrl}`);
+      }
+    });
+  })().catch((err) => {
+    console.error('[dayrack] startup failed:', err);
+    process.exit(1);
   });
 }

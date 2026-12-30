@@ -14,20 +14,21 @@ process.env.ENABLE_DEMO_ACCOUNT = 'true';
 
 const { createApp } = await import('../src/index.js');
 const { getDb, resetDbHandle } = await import('../src/db.js');
-const { ensureDemoAccount } = await import('../src/seed.js');
+const { ensureDemoAccount, ensureDemoFormalSeed, ensureDemoComfortSeed } = await import('../src/seed.js');
+const { getStore, resetStoreHandle } = await import('../src/store/index.js');
 const { isPrivateIp, assertSafeExternalUrl, detectImageType } = await import('../src/security.js');
 const { extractTodayHints } = await import('../src/services/calendar.js');
 const { generateOutfits, buildStylistReply, extractBannedColors, parsePromptIntent, computeWardrobeGaps, formatLearnedSummary } = await import('../src/services/stylistEngine.js');
 const { encryptSecret, decryptSecret, maskApiKey } = await import('../src/crypto.js');
 const { STYLE_OPTIONS, FABRIC_OPTIONS, SIMPLE_CATEGORY_OPTIONS, SIMPLE_FABRIC_OPTIONS, getDefaultStyleAndFormality, getLocalDateStr, inferGarmentMetadata, resolveColorHex, normalizeColorName, deltaE2000, rgbToLab, nearestPerceptualColor } = await import('../../shared/styles.js');
-const { ensureDemoFormalSeed, ensureDemoComfortSeed } = await import('../src/seed.js');
 const { buildDaySplitsFromHourly } = await import('../src/services/weather.js');
 const { analyzeGarmentPhotoWithGemini, pickContrastOutfitWithGemini, planCalendarWithGemini, sanitizeModelName } = await import('../src/services/aiProviders.js');
 const { getLanAddresses } = await import('../src/network.js');
 const { pickTomorrowPair } = await import('../src/services/tomorrowPicker.js');
 
 const db = getDb();
-ensureDemoAccount(db);
+const store = getStore();
+await ensureDemoAccount(store);
 const app = createApp();
 const server = http.createServer(app);
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -55,6 +56,7 @@ async function req(method, urlPath, body) {
 test.after(() => {
   server.close();
   resetDbHandle();
+  resetStoreHandle();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -302,7 +304,7 @@ test('Formal wear end-to-end workflow: validation, seed, search, auto-tag, outfi
   assert.ok(!JSON.stringify(hints).includes('SecretCo'));
 
   // Non-destructive formal seed migration check
-  ensureDemoFormalSeed(db);
+  await ensureDemoFormalSeed(store);
   const demo = await req('POST', '/api/auth/demo');
   assert.equal(demo.status, 200);
   const arjunId = demo.data.profiles.find((p) => p.name === 'Arjun').id;
@@ -518,7 +520,7 @@ test('Full-Day Comfort & Commute Weather Intelligence: migration, hourly splits,
   assert.ok(quickPick.garmentIds.includes('t_syn') || quickPick.garments.some((g) => g.noIron));
 
   // 5. End-to-end API: demo seed enrichment, CRUD, fabric/noIron search & filter, export
-  ensureDemoComfortSeed(db);
+  await ensureDemoComfortSeed(store);
   const demo = await req('POST', '/api/auth/demo');
   const arjunId = demo.data.profiles.find((p) => p.name === 'Arjun').id;
 

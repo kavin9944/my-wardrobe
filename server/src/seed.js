@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { getDb, safeJsonParse } from './db.js';
+import { getStore, safeJsonParse } from './store/index.js';
 import { hashPassword } from './crypto.js';
 import { FORMAL_STYLE } from '../../shared/styles.js';
 
@@ -420,175 +420,173 @@ const MEERA_GARMENTS = [
   },
 ];
 
-export function ensureDemoAccount(db = getDb()) {
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(DEMO_EMAIL);
+export async function ensureDemoAccount(store = getStore()) {
+  const existing = await store.getUserByEmail(DEMO_EMAIL);
   if (existing) {
     return existing.id;
   }
 
   const now = new Date().toISOString();
   const userId = 'usr_demo_household';
-  db.prepare(
-    'INSERT INTO users (id, email, password_hash, is_demo, created_at) VALUES (?, ?, ?, 1, ?)'
-  ).run(userId, DEMO_EMAIL, hashPassword(DEMO_PASSWORD), now);
+  await store.createUser({
+    id: userId,
+    email: DEMO_EMAIL,
+    password_hash: hashPassword(DEMO_PASSWORD),
+    is_demo: 1,
+    created_at: now,
+  });
 
   // Profile 1: Arjun (full rich wardrobe matching the reel feel)
   const arjunId = 'prf_demo_arjun';
-  db.prepare(
-    `INSERT INTO profiles (
-      id, user_id, name, wear_type, styles_json, town, latitude, longitude,
-      photo_path, photo_consent, avatar_variant,
-      size_shirt, size_tshirt, size_trousers, size_shoes, size_jacket, fit_notes,
-      morning_alert_time, morning_alert_enabled,
-      fav_shops, budget_shirt, budget_trousers, budget_shoes, budget_jacket, currency,
-      learned_likes_json, learned_dislikes_json, onboarded, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`
-  ).run(
-    arjunId,
-    userId,
-    'Arjun',
-    'Menswear',
-    JSON.stringify(['Smart casual', 'Streetwear', 'Classic']),
-    'Surrey',
-    51.2362,
-    -0.5704,
-    '/images/studio/profile-arjun.png',
-    'arjun',
-    '39',
-    'L',
-    '32',
-    'UK 10',
-    '40R',
-    'Zara runs slim, take L.',
-    '07:30',
-    'Uniqlo, Zara, COS',
-    3500,
-    4500,
-    8000,
-    9000,
-    'INR',
-    JSON.stringify({ navy: 3, cream: 2, terracotta: 2, blue: 1 }),
-    JSON.stringify({ yellow: 2 }),
-    now,
-    now
-  );
+  await store.createProfile({
+    id: arjunId,
+    user_id: userId,
+    name: 'Arjun',
+    wear_type: 'Menswear',
+    styles_json: JSON.stringify(['Smart casual', 'Streetwear', 'Classic']),
+    town: 'Surrey',
+    latitude: 51.2362,
+    longitude: -0.5704,
+    photo_path: '/images/studio/profile-arjun.png',
+    photo_consent: 1,
+    avatar_variant: 'arjun',
+    size_shirt: '39',
+    size_tshirt: 'L',
+    size_trousers: '32',
+    size_shoes: 'UK 10',
+    size_jacket: '40R',
+    fit_notes: 'Zara runs slim, take L.',
+    morning_alert_time: '07:30',
+    morning_alert_enabled: 1,
+    fav_shops: 'Uniqlo, Zara, COS',
+    budget_shirt: 3500,
+    budget_trousers: 4500,
+    budget_shoes: 8000,
+    budget_jacket: 9000,
+    currency: 'INR',
+    learned_likes_json: JSON.stringify({ navy: 3, cream: 2, terracotta: 2, blue: 1 }),
+    learned_dislikes_json: JSON.stringify({ yellow: 2 }),
+    onboarded: 1,
+    created_at: now,
+    updated_at: now,
+  });
 
   // Profile 2: Meera (household switcher demo)
   const meeraId = 'prf_demo_meera';
-  db.prepare(
-    `INSERT INTO profiles (
-      id, user_id, name, wear_type, styles_json, town, latitude, longitude,
-      photo_path, photo_consent, avatar_variant,
-      size_shirt, size_tshirt, size_trousers, size_shoes, size_jacket, fit_notes,
-      morning_alert_time, morning_alert_enabled,
-      fav_shops, currency, learned_likes_json, learned_dislikes_json, onboarded, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 1, ?, ?)`
-  ).run(
-    meeraId,
-    userId,
-    'Meera',
-    'Womenswear',
-    JSON.stringify(['Minimal', 'Smart casual']),
-    'Surrey',
-    51.2362,
-    -0.5704,
-    '/images/studio/profile-meera.png',
-    'meera',
-    'S',
-    'M',
-    '28',
-    'UK 6',
-    'S',
-    'Prefers relaxed shoulder cuts.',
-    '08:00',
-    'COS, Muji, Fabindia',
-    'INR',
-    JSON.stringify({ olive: 2, cream: 2, white: 1 }),
-    JSON.stringify({}),
-    now,
-    now
-  );
-
-  const insertGarment = db.prepare(
-    `INSERT INTO garments (
-      id, profile_id, name, category, sub_category, color, secondary_color, brand,
-      style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, ?, ?, '', ?)`
-  );
+  await store.createProfile({
+    id: meeraId,
+    user_id: userId,
+    name: 'Meera',
+    wear_type: 'Womenswear',
+    styles_json: JSON.stringify(['Minimal', 'Smart casual']),
+    town: 'Surrey',
+    latitude: 51.2362,
+    longitude: -0.5704,
+    photo_path: '/images/studio/profile-meera.png',
+    photo_consent: 1,
+    avatar_variant: 'meera',
+    size_shirt: 'S',
+    size_tshirt: 'M',
+    size_trousers: '28',
+    size_shoes: 'UK 6',
+    size_jacket: 'S',
+    fit_notes: 'Prefers relaxed shoulder cuts.',
+    morning_alert_time: '08:00',
+    morning_alert_enabled: 0,
+    fav_shops: 'COS, Muji, Fabindia',
+    currency: 'INR',
+    learned_likes_json: JSON.stringify({ olive: 2, cream: 2, white: 1 }),
+    learned_dislikes_json: JSON.stringify({}),
+    onboarded: 1,
+    created_at: now,
+    updated_at: now,
+  });
 
   const arjunGarmentIds = [];
   for (let i = 0; i < SEED_GARMENTS.length; i += 1) {
     const g = SEED_GARMENTS[i];
     const gid = `gar_arjun_${String(i + 1).padStart(2, '0')}`;
     arjunGarmentIds.push(gid);
-    insertGarment.run(
-      gid,
-      arjunId,
-      g.name,
-      g.category,
-      g.subCategory,
-      g.color,
-      g.secondaryColor || '',
-      g.brand,
-      JSON.stringify(g.styleTags),
-      JSON.stringify(g.seasons),
-      g.formality,
-      g.warmth,
-      g.rainSafe ? 1 : 0,
-      g.fabric ?? null,
-      g.noIron ? 1 : 0,
-      g.imagePath,
-      g.wearCount,
-      g.notes,
-      now
-    );
+    await store.createGarment({
+      id: gid,
+      profile_id: arjunId,
+      name: g.name,
+      category: g.category,
+      sub_category: g.subCategory,
+      color: g.color,
+      secondary_color: g.secondaryColor || '',
+      brand: g.brand,
+      style_tags_json: JSON.stringify(g.styleTags),
+      seasons_json: JSON.stringify(g.seasons),
+      formality: g.formality,
+      warmth: g.warmth,
+      rain_safe: g.rainSafe ? 1 : 0,
+      fabric: g.fabric ?? null,
+      no_iron: g.noIron ? 1 : 0,
+      status: 'clean',
+      image_path: g.imagePath,
+      wear_count: g.wearCount,
+      last_worn_at: null,
+      notes: g.notes,
+      source_url: '',
+      created_at: now,
+    });
   }
 
   for (let i = 0; i < MEERA_GARMENTS.length; i += 1) {
     const g = MEERA_GARMENTS[i];
-    insertGarment.run(
-      `gar_meera_${String(i + 1).padStart(2, '0')}`,
-      meeraId,
-      g.name,
-      g.category,
-      g.subCategory || '',
-      g.color,
-      '',
-      g.brand,
-      JSON.stringify(g.styleTags),
-      JSON.stringify(g.seasons),
-      g.formality,
-      g.warmth,
-      g.rainSafe ? 1 : 0,
-      g.fabric ?? null,
-      g.noIron ? 1 : 0,
-      g.imagePath,
-      g.wearCount,
-      g.notes,
-      now
-    );
+    await store.createGarment({
+      id: `gar_meera_${String(i + 1).padStart(2, '0')}`,
+      profile_id: meeraId,
+      name: g.name,
+      category: g.category,
+      sub_category: g.subCategory || '',
+      color: g.color,
+      secondary_color: '',
+      brand: g.brand,
+      style_tags_json: JSON.stringify(g.styleTags),
+      seasons_json: JSON.stringify(g.seasons),
+      formality: g.formality,
+      warmth: g.warmth,
+      rain_safe: g.rainSafe ? 1 : 0,
+      fabric: g.fabric ?? null,
+      no_iron: g.noIron ? 1 : 0,
+      status: 'clean',
+      image_path: g.imagePath,
+      wear_count: g.wearCount,
+      last_worn_at: null,
+      notes: g.notes,
+      source_url: '',
+      created_at: now,
+    });
   }
 
   // Initial saved memory note
-  db.prepare(
-    'INSERT INTO memories (id, profile_id, note, source, created_at) VALUES (?, ?, ?, ?, ?)'
-  ).run('mem_demo_1', arjunId, 'I never wear yellow.', 'manual', now);
+  await store.createMemory({
+    id: 'mem_demo_1',
+    profile_id: arjunId,
+    note: 'I never wear yellow.',
+    source: 'manual',
+    created_at: now,
+  });
 
   // Seed one thoughtful initial Stylist thread
-  db.prepare(
-    `INSERT INTO stylist_messages (id, profile_id, role, content, outfits_json, missing_items_json, created_at)
-     VALUES (?, ?, 'user', ?, '[]', '[]', ?)`
-  ).run(crypto.randomUUID(), arjunId, 'Something more relaxed', now);
+  await store.createStylistMessage({
+    id: crypto.randomUUID(),
+    profile_id: arjunId,
+    role: 'user',
+    content: 'Something more relaxed',
+    outfits_json: '[]',
+    missing_items_json: '[]',
+    created_at: now,
+  });
 
-  db.prepare(
-    `INSERT INTO stylist_messages (id, profile_id, role, content, outfits_json, missing_items_json, created_at)
-     VALUES (?, ?, 'assistant', ?, ?, ?, ?)`
-  ).run(
-    crypto.randomUUID(),
-    arjunId,
-    "Let's keep it laid-back with soft layers and an easy fit. You'll want some warmth for the cool air too.",
-    JSON.stringify([
+  await store.createStylistMessage({
+    id: crypto.randomUUID(),
+    profile_id: arjunId,
+    role: 'assistant',
+    content: "Let's keep it laid-back with soft layers and an easy fit. You'll want some warmth for the cool air too.",
+    outfits_json: JSON.stringify([
       {
         garmentIds: ['gar_arjun_05', 'gar_arjun_02', 'gar_arjun_12'],
         rationale: 'The terracotta overshirt lifts the navy knit and denim on a grey day.',
@@ -602,35 +600,34 @@ export function ensureDemoAccount(db = getDb()) {
         feedback: null,
       },
     ]),
-    JSON.stringify([]),
-    new Date(Date.now() + 1000).toISOString()
-  );
+    missing_items_json: JSON.stringify([]),
+    created_at: new Date(Date.now() + 1000).toISOString(),
+  });
 
   // Seed today's initial outfit featuring the signature look inspired by the reel
   const todayStr = new Date().toISOString().slice(0, 10);
-  db.prepare(
-    `INSERT INTO daily_outfits (
-      id, profile_id, outfit_date, garment_ids_json, pinned_ids_json, occasions_json,
-      weather_summary, weather_temp_min, weather_temp_max, weather_is_wet,
-      rationale, missing_items_json, status, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, '[]', ?, ?, 6, 12, 1, ?, ?, 'suggested', ?, ?)`
-  ).run(
-    `day_${arjunId}_${todayStr}`,
-    arjunId,
-    todayStr,
-    JSON.stringify(['gar_arjun_05', 'gar_arjun_02', 'gar_arjun_12']),
-    JSON.stringify(['Filming today']),
-    '6 to 12° and wet.',
-    'The terracotta overshirt gives you a relaxed, sporty feel over the navy stripe knit on a grey, rainy day.',
-    JSON.stringify(['rain-proof shoes']),
-    now,
-    now
-  );
+  await store.createOrUpdateDailyOutfit({
+    id: `day_${arjunId}_${todayStr}`,
+    profile_id: arjunId,
+    outfit_date: todayStr,
+    garment_ids_json: JSON.stringify(['gar_arjun_05', 'gar_arjun_02', 'gar_arjun_12']),
+    pinned_ids_json: '[]',
+    occasions_json: JSON.stringify(['Filming today']),
+    weather_summary: '6 to 12° and wet.',
+    weather_temp_min: 6,
+    weather_temp_max: 12,
+    weather_is_wet: 1,
+    rationale: 'The terracotta overshirt gives you a relaxed, sporty feel over the navy stripe knit on a grey, rainy day.',
+    missing_items_json: JSON.stringify(['rain-proof shoes']),
+    status: 'suggested',
+    created_at: now,
+    updated_at: now,
+  });
 
   return userId;
 }
 
-export function ensureDemoFormalSeed(db = getDb()) {
+export async function ensureDemoFormalSeed(store = getStore()) {
   // Non-destructive, idempotent enrichment for existing demo household formal pieces only.
   // Never touches user-created profiles or deletes any existing rows.
   const demoFormalIds = [
@@ -642,98 +639,85 @@ export function ensureDemoFormalSeed(db = getDb()) {
     'gar_arjun_16', // Espresso Chelsea boots
     'gar_meera_03', // Taupe pleated chinos
   ];
-  const selectRow = db.prepare('SELECT id, style_tags_json FROM garments WHERE id = ?');
-  const updateTags = db.prepare('UPDATE garments SET style_tags_json = ? WHERE id = ?');
 
   for (const gid of demoFormalIds) {
-    const row = selectRow.get(gid);
+    const row = await store.getGarment(gid, 'prf_demo_arjun') || await store.getGarment(gid, 'prf_demo_meera');
     if (!row) continue;
     const tags = safeJsonParse(row.style_tags_json, []);
     if (!tags.includes(FORMAL_STYLE)) {
       tags.unshift(FORMAL_STYLE);
-      updateTags.run(JSON.stringify(tags), gid);
+      await store.updateGarment(gid, row.profile_id, { style_tags_json: JSON.stringify(tags) });
     }
   }
 
   // Ensure Meera's demo profile has the 2 formal staples without disturbing existing rows
-  const meeraProfile = db.prepare('SELECT id FROM profiles WHERE id = ?').get('prf_demo_meera');
+  const meeraProfile = await store.getProfileById('prf_demo_meera');
   if (meeraProfile) {
     const now = new Date().toISOString();
-    const insertIfMissing = db.prepare(
-      `INSERT OR IGNORE INTO garments (
-        id, profile_id, name, category, sub_category, color, secondary_color, brand,
-        style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-        image_path, wear_count, notes, source_url, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, ?, ?, '', ?)`
-    );
     const meeraExtras = [
       { id: 'gar_meera_05', ...MEERA_GARMENTS[4] },
       { id: 'gar_meera_06', ...MEERA_GARMENTS[5] },
     ];
     for (const g of meeraExtras) {
       if (!g.name) continue;
-      insertIfMissing.run(
-        g.id,
-        'prf_demo_meera',
-        g.name,
-        g.category,
-        g.subCategory || '',
-        g.color,
-        g.brand,
-        JSON.stringify(g.styleTags),
-        JSON.stringify(g.seasons),
-        g.formality,
-        g.warmth,
-        g.rainSafe ? 1 : 0,
-        g.fabric ?? null,
-        g.noIron ? 1 : 0,
-        g.imagePath,
-        g.wearCount,
-        g.notes,
-        now
-      );
+      const existing = await store.getGarment(g.id, 'prf_demo_meera');
+      if (existing) continue;
+      await store.createGarment({
+        id: g.id,
+        profile_id: 'prf_demo_meera',
+        name: g.name,
+        category: g.category,
+        sub_category: g.subCategory || '',
+        color: g.color,
+        secondary_color: '',
+        brand: g.brand,
+        style_tags_json: JSON.stringify(g.styleTags),
+        seasons_json: JSON.stringify(g.seasons),
+        formality: g.formality,
+        warmth: g.warmth,
+        rain_safe: g.rainSafe ? 1 : 0,
+        fabric: g.fabric ?? null,
+        no_iron: g.noIron ? 1 : 0,
+        status: 'clean',
+        image_path: g.imagePath,
+        wear_count: g.wearCount,
+        last_worn_at: null,
+        notes: g.notes,
+        source_url: '',
+        created_at: now,
+      });
     }
   }
 }
 
-export function ensureDemoComfortSeed(db = getDb()) {
+export async function ensureDemoComfortSeed(store = getStore()) {
   // Non-destructive, idempotent enrichment adding fabric & no_iron defaults
   // ONLY to untouched seeded demo garments (never overwrites user-created profiles).
-  const selectById = db.prepare('SELECT id, fabric, no_iron FROM garments WHERE id = ?');
-  const updateComfort = db.prepare('UPDATE garments SET fabric = ?, no_iron = ? WHERE id = ?');
-
   for (let i = 0; i < SEED_GARMENTS.length; i += 1) {
     const g = SEED_GARMENTS[i];
     const gid = `gar_arjun_${String(i + 1).padStart(2, '0')}`;
-    const row = selectById.get(gid);
+    const row = await store.getGarment(gid, 'prf_demo_arjun');
     if (!row) continue;
     if (row.fabric === null && row.no_iron === 0) {
-      updateComfort.run(g.fabric ?? null, g.noIron ? 1 : 0, gid);
+      await store.updateGarment(gid, 'prf_demo_arjun', { fabric: g.fabric ?? null, no_iron: g.noIron ? 1 : 0 });
     }
   }
 
   for (let i = 0; i < MEERA_GARMENTS.length; i += 1) {
     const g = MEERA_GARMENTS[i];
     const gid = `gar_meera_${String(i + 1).padStart(2, '0')}`;
-    const row = selectById.get(gid);
+    const row = await store.getGarment(gid, 'prf_demo_meera');
     if (!row) continue;
     if (row.fabric === null && row.no_iron === 0) {
-      updateComfort.run(g.fabric ?? null, g.noIron ? 1 : 0, gid);
+      await store.updateGarment(gid, 'prf_demo_meera', { fabric: g.fabric ?? null, no_iron: g.noIron ? 1 : 0 });
     }
   }
 }
 
-export function seedStarterWardrobeForProfile(profileId, db = getDb()) {
-  const count = db.prepare('SELECT COUNT(*) as cnt FROM garments WHERE profile_id = ?').get(profileId).cnt;
+export async function seedStarterWardrobeForProfile(profileId, store = getStore()) {
+  const count = await store.countGarments(profileId);
   if (count > 0) return;
   const now = new Date().toISOString();
-  const insert = db.prepare(
-    `INSERT INTO garments (
-      id, profile_id, name, category, sub_category, color, secondary_color, brand,
-      style_tags_json, seasons_json, formality, warmth, rain_safe, fabric, no_iron, status,
-      image_path, wear_count, notes, source_url, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'clean', ?, 0, ?, '', ?)`
-  );
   // Balanced 6-piece starter wardrobe including Formal wear staples + everyday smart casual pieces
   const starterNames = [
     'Navy wool blazer',
@@ -748,25 +732,29 @@ export function seedStarterWardrobeForProfile(profileId, db = getDb()) {
     .filter(Boolean);
 
   for (const g of starterItems) {
-    insert.run(
-      `gar_${crypto.randomUUID().slice(0, 12)}`,
-      profileId,
-      g.name,
-      g.category,
-      g.subCategory,
-      g.color,
-      g.secondaryColor || '',
-      g.brand,
-      JSON.stringify(g.styleTags),
-      JSON.stringify(g.seasons),
-      g.formality,
-      g.warmth,
-      g.rainSafe ? 1 : 0,
-      g.fabric ?? null,
-      g.noIron ? 1 : 0,
-      g.imagePath,
-      g.notes,
-      now
-    );
+    await store.createGarment({
+      id: `gar_${crypto.randomUUID().slice(0, 12)}`,
+      profile_id: profileId,
+      name: g.name,
+      category: g.category,
+      sub_category: g.subCategory,
+      color: g.color,
+      secondary_color: g.secondaryColor || '',
+      brand: g.brand,
+      style_tags_json: JSON.stringify(g.styleTags),
+      seasons_json: JSON.stringify(g.seasons),
+      formality: g.formality,
+      warmth: g.warmth,
+      rain_safe: g.rainSafe ? 1 : 0,
+      fabric: g.fabric ?? null,
+      no_iron: g.noIron ? 1 : 0,
+      status: 'clean',
+      image_path: g.imagePath,
+      wear_count: 0,
+      last_worn_at: null,
+      notes: g.notes,
+      source_url: '',
+      created_at: now,
+    });
   }
 }
