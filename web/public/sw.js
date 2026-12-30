@@ -1,11 +1,13 @@
-const CACHE_NAME = 'my-wardrobe-shell-v1';
+const CACHE_NAME = 'my-wardrobe-shell-v2';
 const APP_SHELL = [
   '/',
   '/app',
   '/manifest.webmanifest',
-  '/favicon.svg',
-  '/icons/icon-192.png',
-  '/icons/icon-512.png',
+  '/icons/favicon.ico',
+  '/icons/favicon-32x32.png',
+  '/icons/apple-touch-icon.png',
+  '/icons/icon-192x192.png',
+  '/icons/icon-512x512.png',
 ];
 
 self.addEventListener('install', (event) => {
