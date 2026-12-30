@@ -479,3 +479,60 @@ export async function planCalendarWithGemini({ apiKey, model, daySpecs = [], wea
     return {};
   }
 }
+
+export async function suggestWeatherExtrasWithGemini({ apiKey, model, weather, weekday = '' }) {
+  if (!apiKey || !weather) return null;
+  const targetModel = sanitizeModelName('gemini', model);
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(targetModel)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+  const prompt = [
+    'You are a practical weather-aware wardrobe assistant.',
+    'Analyze the forecast below and list 0 to 3 EXTRA accessories/layers to carry or wear beyond Shirt + Pant + Shoes.',
+    'Examples: umbrella (if rain/drizzle/showers >= 35%), sweater or warm jacket (if cold <= 16°C), light sweater/layer (if cool morning <= 21°C or big temp swing), sunglasses & water (if hot >= 32°C).',
+    'If weather is mild and dry with no extras needed, return an empty array [].',
+    `Day: ${weekday || 'Today'}`,
+    `Location: ${weather.town || 'Unknown'}`,
+    `Summary: ${weather.summary}`,
+    `Min/Max: ${weather.tempMin}°C to ${weather.tempMax}°C, Rain chance: ${weather.precipChance ?? 0}%`,
+    weather.day_splits ? `Splits: ${JSON.stringify(weather.day_splits)}` : '',
+    'Return ONLY JSON: {"essentials":[{"kind":"umbrella"|"sweater"|"layer"|"sun","item":"short action (2-5 words)","reason":"one crisp phrase"}]}',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        contents: [{ parts: [{ text: prompt }] }],
+        generationConfig: {
+          responseMimeType: 'application/json',
+          temperature: 0.2,
+          maxOutputTokens: 320,
+        },
+      }),
+      signal: AbortSignal.timeout(8000),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    const parts = data?.candidates?.[0]?.content?.parts || [];
+    const text = parts.find((p) => typeof p?.text === 'string' && p.text.trim() && !p.thought)?.text?.trim() || '';
+    if (!text) return null;
+    const parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim());
+    const validKinds = new Set(['umbrella', 'sweater', 'layer', 'sun']);
+    const list = Array.isArray(parsed?.essentials) ? parsed.essentials : [];
+    const clean = list
+      .filter((x) => x && typeof x.item === 'string' && x.item.trim())
+      .slice(0, 3)
+      .map((x) => ({
+        kind: validKinds.has(String(x.kind)) ? String(x.kind) : 'layer',
+        item: String(x.item).trim().slice(0, 48),
+        reason: String(x.reason || '').trim().slice(0, 90),
+        ai: true,
+      }));
+    return clean;
+  } catch {
+    return null;
+  }
+}

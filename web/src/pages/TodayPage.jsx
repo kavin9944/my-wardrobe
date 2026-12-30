@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { motion } from 'framer-motion';
+import { CloudRain, Layers, Sun, ThermometerSnowflake, Umbrella } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { GarmentThumb } from '../components/GarmentCard.jsx';
 import { WalkingCompanion } from '../components/MascotAvatars.jsx';
@@ -18,7 +19,9 @@ export function TodayPage({ profile, onToast }) {
   const [error, setError] = useState('');
 
   const weekday = WEEKDAYS[new Date().getDay()];
+  const isSunday = new Date().getDay() === 0;
   const isSorted = outfit?.status === 'worn';
+  const essentials = weather?.essentials || outfit?.weather?.essentials || [];
 
   const loadToday = useCallback(async () => {
     if (!profile?.id) return;
@@ -181,6 +184,41 @@ export function TodayPage({ profile, onToast }) {
             )}
 
             <p>{outfit?.rationale}</p>
+            {isSunday && (
+              <p className="inline-flex w-fit rounded-[2px] border border-[#1b2e44]/20 bg-[#f4f2ee] px-2.5 py-1 text-[12px] font-medium text-[#1b2e44]">
+                Sunday holiday — relaxed day, no formal outfit required.
+              </p>
+            )}
+            {essentials.length > 0 && (
+              <div className="mt-2 border border-[#1b2e44]/14 bg-[#f4f2ee] p-3 space-y-2" aria-label="Weather extras">
+                <p className="font-mono-meta text-[11px] uppercase tracking-wide text-[#4f5d6d]">
+                  Weather extras{essentials.some((e) => e.ai) ? ' · AI' : ''}
+                </p>
+                <ul className="space-y-1.5">
+                  {essentials.map((extra, idx) => {
+                    const Icon =
+                      extra.kind === 'umbrella'
+                        ? Umbrella
+                        : extra.kind === 'sweater'
+                          ? ThermometerSnowflake
+                          : extra.kind === 'sun'
+                            ? Sun
+                            : extra.kind === 'rain'
+                              ? CloudRain
+                              : Layers;
+                    return (
+                      <li key={`${extra.item}-${idx}`} className="flex items-start gap-2 text-[13px] text-[#1b2e44]">
+                        <Icon size={15} className="shrink-0 mt-0.5 text-[#1b2e44]" />
+                        <span>
+                          <strong className="font-medium">{extra.item}</strong>
+                          {extra.reason ? <span className="text-[#4f5d6d]"> — {extra.reason}</span> : null}
+                        </span>
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            )}
             {outfit?.missingItems?.length > 0 && (
               <p className="text-[#4f5d6d]">
                 Still missing: {outfit.missingItems.join(', ')}.

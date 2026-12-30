@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Check, Lock, RefreshCw } from 'lucide-react';
+import { Check, Layers, Lock, RefreshCw, Sun, ThermometerSnowflake, Umbrella } from 'lucide-react';
 import { displayCategoryLabel, displayFabricLabel, displayShoeStyle, resolveColorHex } from '@shared/styles.js';
 import { api } from '../lib/api.js';
 import { GarmentThumb } from '../components/GarmentCard.jsx';
@@ -119,6 +119,39 @@ export function TomorrowPage({ profile, onToast }) {
             <p className="mt-3 text-[14.5px] text-[#4f5d6d] max-w-[54ch]">
               {tomorrow.rationale}
             </p>
+          )}
+          {tomorrow?.isHoliday && (
+            <p className="mt-2 inline-flex w-fit rounded-[2px] border border-[#1b2e44]/20 bg-[#f4f2ee] px-2.5 py-1 text-[12px] font-medium text-[#1b2e44]">
+              Sunday holiday — skipped in Calendar auto-fill.
+            </p>
+          )}
+          {Array.isArray(tomorrow?.essentials) && tomorrow.essentials.length > 0 && (
+            <div className="mt-3 max-w-[54ch] border border-[#1b2e44]/14 bg-[#f4f2ee] p-3 space-y-1.5" aria-label="Weather extras for tomorrow">
+              <p className="font-mono-meta text-[11px] uppercase tracking-wide text-[#4f5d6d]">
+                Weather extras{tomorrow.essentials.some((e) => e.ai) ? ' · AI' : ''}
+              </p>
+              <ul className="space-y-1">
+                {tomorrow.essentials.map((extra, idx) => {
+                  const Icon =
+                    extra.kind === 'umbrella'
+                      ? Umbrella
+                      : extra.kind === 'sweater'
+                        ? ThermometerSnowflake
+                        : extra.kind === 'sun'
+                          ? Sun
+                          : Layers;
+                  return (
+                    <li key={`${extra.item}-${idx}`} className="flex items-start gap-2 text-[13px] text-[#1b2e44]">
+                      <Icon size={14} className="shrink-0 mt-0.5 text-[#1b2e44]" />
+                      <span>
+                        <strong className="font-medium">{extra.item}</strong>
+                        {extra.reason ? <span className="text-[#4f5d6d]"> — {extra.reason}</span> : null}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
           )}
         </div>
 

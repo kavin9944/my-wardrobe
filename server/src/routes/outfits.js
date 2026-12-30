@@ -6,7 +6,7 @@ import { requireAuth, requireOwnedProfile } from '../auth.js';
 import { getForecastForProfile } from '../services/weather.js';
 import { generateOutfits, learnFromFeedback } from '../services/stylistEngine.js';
 import { pickTomorrowPair } from '../services/tomorrowPicker.js';
-import { pickContrastOutfitWithGemini, planCalendarWithGemini } from '../services/aiProviders.js';
+import { pickContrastOutfitWithGemini, planCalendarWithGemini, suggestWeatherExtrasWithGemini } from '../services/aiProviders.js';
 import { decryptSecret } from '../crypto.js';
 import { filterPantsForDayRule, filterTopsForDayRule, getDefaultStyleAndFormality, getLocalDateStr, getWeekdayNameForDate, isCasualOutfitDay, isFormalShoe, isJeanFabric, isSundayHoliday } from '../../../shared/styles.js';
 
@@ -339,6 +339,38 @@ function getDateRangeStrings(startStr, count) {
   return list;
 }
 
+const essentialsCache = new Map();
+async function resolveWeatherEssentials(profileRow, store, weather, dateStr) {
+  const base = Array.isArray(weather?.essentials) ? weather.essentials : [];
+  if (!weather) return base;
+  const cacheKey = `${profileRow.id}:${dateStr}:${weather.fetchedAt || weather.summary}`;
+  const hit = essentialsCache.get(cacheKey);
+  if (hit && Date.now() - hit.ts < 30 * 60 * 1000) return hit.value;
+
+  let result = base;
+  try {
+    const conn = await store.getAiConnection(profileRow.id, 'gemini');
+    if (conn) {
+      const apiKey = decryptSecret(conn.api_key_enc);
+      if (apiKey) {
+        const aiExtras = await suggestWeatherExtrasWithGemini({
+          apiKey,
+          model: conn.model,
+          weather,
+          weekday: getWeekdayLabel(dateStr),
+        });
+        if (Array.isArray(aiExtras)) {
+          result = aiExtras;
+        }
+      }
+    }
+  } catch {
+    // keep deterministic weather essentials fallback
+  }
+  essentialsCache.set(cacheKey, { ts: Date.now(), value: result });
+  return result;
+}
+
 router.get('/:id/today', requireOwnedProfile, async (req, res) => {
   const store = getStore();
   const row = await ensureTodayOutfit(req.profileRow, store);
@@ -347,6 +379,8 @@ router.get('/:id/today', requireOwnedProfile, async (req, res) => {
   const outfit = hydrateDailyOutfit(row, byId);
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
+  const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, row.outfit_date);
+  weather.essentials = essentials;
   // Keep live weather summary fresh if today's row exists
   if (weather.summary && weather.summary !== row.weather_summary) {
     await store.updateDailyOutfit(row.id, {
@@ -366,6 +400,7 @@ router.get('/:id/today', requireOwnedProfile, async (req, res) => {
     source: weather.source || 'open-meteo',
     fetchedAt: weather.fetchedAt || null,
     day_splits: weather.day_splits || null,
+    essentials,
     hotAfternoon: Boolean(weather.hotAfternoon),
     tempSwing: Boolean(weather.tempSwing),
     morningRain: Boolean(weather.morningRain),
@@ -678,7 +713,16 @@ router.get('/:id/tomorrow', requireOwnedProfile, async (req, res) => {
   const row = await ensureTomorrowOutfitRow(req.profileRow, store);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
-  return res.json({ tomorrow: formatTomorrowResponse(row, byId) });
+  const profile = formatProfile(req.profileRow);
+  const weather = await getForecastForProfile(profile);
+  const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, row.outfit_date);
+  return res.json({
+    tomorrow: {
+      ...formatTomorrowResponse(row, byId),
+      isHoliday: isSundayHoliday(row.outfit_date),
+      essentials,
+    },
+  });
 });
 
 // Short in-memory rolling history per profile so repeated "Another outfit" clicks cycle through the closet

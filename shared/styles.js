@@ -369,11 +369,13 @@ export function isSundayHoliday(dateOrStr = new Date()) {
 
 export function getTshirtAssignedDay(garment) {
   if (!garment || String(garment.category || '').toLowerCase() !== 'tshirt') return '';
-  const sub = String(garment.subCategory || '').toLowerCase().trim();
+  const sub = String(garment.subCategory || garment.sub_category || '').toLowerCase().trim();
   if (sub === 'friday' || sub === 'saturday') return sub;
   const hay = `${garment.name || ''} ${garment.color || ''} ${garment.notes || ''}`.toLowerCase();
   if (hay.includes('friday')) return 'friday';
   if (hay.includes('saturday')) return 'saturday';
+  if (/\b(navy|midnight blue|midnight)\b/.test(hay)) return 'friday';
+  if (/\b(burgundy|maroon|wine)\b/.test(hay)) return 'saturday';
   return '';
 }
 

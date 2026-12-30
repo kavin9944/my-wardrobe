@@ -103,6 +103,70 @@ export function buildDaySplitsFromHourly(hourly) {
   };
 }
 
+export function buildWeatherEssentials(weather) {
+  if (!weather) return [];
+  const items = [];
+  const tempMin = Number(weather.tempMin ?? 22);
+  const tempMax = Number(weather.tempMax ?? 26);
+  const morningTemp = weather.day_splits?.morning?.temp;
+  const afternoonTemp = weather.day_splits?.afternoon?.temp ?? tempMax;
+  const eveningTemp = weather.day_splits?.evening?.temp;
+  const precip = Number(weather.precipChance ?? 0);
+  const morningRain = Boolean(weather.morningRain || (weather.day_splits?.morning?.rainChance ?? 0) >= 35);
+  const afternoonRain = (weather.day_splits?.afternoon?.rainChance ?? 0) >= 35;
+  const eveningRain = Boolean(weather.eveningCommuteRain || (weather.day_splits?.evening?.rainChance ?? 0) >= 35);
+  const isWet = Boolean(weather.isWet || precip >= 35 || morningRain || afternoonRain || eveningRain);
+
+  if (isWet) {
+    const when = morningRain && eveningRain
+      ? 'all day (morning & 5–6 PM commute)'
+      : eveningRain
+        ? 'during the 5–6 PM commute'
+        : morningRain
+          ? 'this morning'
+          : afternoonRain
+            ? 'this afternoon'
+            : `${weather.condition || 'rain'}${precip >= 35 ? ` (${Math.round(precip)}%)` : ''}`;
+    items.push({
+      kind: 'umbrella',
+      item: 'Carry an umbrella',
+      reason: `Rain expected ${when}.`,
+    });
+  }
+
+  const coldest = Math.min(
+    tempMin,
+    ...(typeof morningTemp === 'number' ? [morningTemp] : []),
+    ...(typeof eveningTemp === 'number' ? [eveningTemp] : [])
+  );
+  if (coldest <= 16) {
+    items.push({
+      kind: 'sweater',
+      item: 'Wear a sweater / warm jacket',
+      reason: `Cold weather (${coldest}°C) — add a warm layer over your outfit.`,
+    });
+  } else if (coldest <= 21 || weather.tempSwing) {
+    const label = typeof morningTemp === 'number' ? `${morningTemp}°C morning` : `${coldest}°C`;
+    items.push({
+      kind: 'layer',
+      item: 'Bring a light sweater / layer',
+      reason: weather.tempSwing
+        ? `Cool morning (${label}) warming to ${afternoonTemp}°C.`
+        : `Chilly ${label} — keep an easy layer handy.`,
+    });
+  }
+
+  if (afternoonTemp >= 32 || weather.hotAfternoon) {
+    items.push({
+      kind: 'sun',
+      item: 'Sunglasses & water',
+      reason: `Warm peak (${afternoonTemp}°C) — stay cool and hydrated.`,
+    });
+  }
+
+  return items;
+}
+
 export async function geocodeTown(town) {
   const query = String(town || '').trim();
   if (!query) return null;
@@ -161,7 +225,7 @@ export async function getForecastForProfile(profile) {
           const splitInfo = buildDaySplitsFromHourly(data?.hourly);
           const isWet = mapped.isWet || precip >= 50 || splitInfo.morningRain || splitInfo.eveningCommuteRain;
           const desc = isWet && !mapped.isWet ? 'chance of rain' : mapped.label;
-          const value = {
+          const baseValue = {
             town: resolvedName,
             latitude: lat,
             longitude: lon,
@@ -181,6 +245,7 @@ export async function getForecastForProfile(profile) {
             morningRain: splitInfo.morningRain,
             eveningCommuteRain: splitInfo.eveningCommuteRain,
           };
+          const value = { ...baseValue, essentials: buildWeatherEssentials(baseValue) };
           console.log(`[dayrack:weather] Open-Meteo live ok for "${resolvedName}": ${value.summary}`);
           cache.set(cacheKey, { ts: Date.now(), value });
           return value;
@@ -246,6 +311,7 @@ export async function getForecastForProfile(profile) {
         morningRain: false,
         eveningCommuteRain: false,
       };
+  value.essentials = buildWeatherEssentials(value);
   console.warn(`[dayrack:weather] Using offline fallback forecast for "${town}": ${value.summary}`);
   cache.set(cacheKey, { ts: Date.now(), value });
   return value;

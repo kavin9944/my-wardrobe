@@ -183,7 +183,7 @@ export function CalendarPage({ profile, onToast }) {
             Calendar
           </h1>
           <p className="mt-2 text-[14px] text-[#4f5d6d] max-w-[52ch]">
-            Tap any date to inspect, lock in, or shuffle. Rules apply automatically: Formal Mon–Wed, Jeans Thu, Midnight Blue Polo Fri, Burgundy Polo Sat, Holiday Sun.
+            Tap any date to inspect, lock in, or shuffle. Rules apply automatically: Formal Mon–Wed, Jeans Thu, Navy Polo Fri, Burgundy Polo Sat, Holiday Sun.
           </p>
         </div>
 
