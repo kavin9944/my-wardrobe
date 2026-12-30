@@ -13,6 +13,8 @@ export function makeSqliteStore() {
     createUser: ({ id, email, password_hash, is_demo, created_at }) =>
       db().prepare('INSERT INTO users (id, email, password_hash, is_demo, created_at) VALUES (?, ?, ?, ?, ?)').run(id, email, password_hash, is_demo ? 1 : 0, created_at),
     getUserById: (id) => db().prepare('SELECT * FROM users WHERE id = ?').get(id),
+    updateUserPassword: (id, password_hash) =>
+      db().prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(password_hash, id),
 
     // ----- sessions -----
     createSession: ({ token_hash, user_id, expires_at, created_at }) =>

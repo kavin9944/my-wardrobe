@@ -6,10 +6,11 @@ import { CompanionPair } from '../components/MascotAvatars.jsx';
 
 export function AuthPage({ onAuthSuccess, onToast }) {
   const navigate = useNavigate();
-  const [mode, setMode] = useState('login'); // 'login' | 'register'
+  const [mode, setMode] = useState('login'); // 'login' | 'register' | 'reset'
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [resetKey, setResetKey] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [isMobileAndroid, setIsMobileAndroid] = useState(false);
@@ -76,9 +77,15 @@ export function AuthPage({ onAuthSuccess, onToast }) {
     setError('');
     setBusy(true);
     try {
-      const res = mode === 'login'
-        ? await api.login({ email, password })
-        : await api.register({ email, password, name: name.trim() || undefined });
+      let res;
+      if (mode === 'login') {
+        res = await api.login({ email, password });
+      } else if (mode === 'reset') {
+        res = await api.resetPassword({ email, resetKey, newPassword: password });
+        onToast?.('Password reset — signed in');
+      } else {
+        res = await api.register({ email, password, name: name.trim() || undefined });
+      }
       await onAuthSuccess(res);
       if (mode === 'register') {
         navigate('/onboarding');
@@ -119,10 +126,12 @@ export function AuthPage({ onAuthSuccess, onToast }) {
       <main className="flex-1 w-full max-w-[960px] mx-auto px-6 md:px-10 py-10 grid grid-cols-1 md:grid-cols-12 gap-12 items-start">
         <section className="md:col-span-6">
           <h1 className="font-display text-[52px] md:text-[60px] leading-[1.02] text-[#1b2e44] mb-3">
-            {mode === 'login' ? 'Sign in to My Wardrobe' : 'Create your household'}
+            {mode === 'login' ? 'Sign in to My Wardrobe' : mode === 'reset' ? 'Reset your password' : 'Create your household'}
           </h1>
           <p className="text-[15px] text-[#4f5d6d] mb-6 max-w-[44ch]">
-            Keep your closet, sizes, saved memories, and daily outfits synced privately in one workspace.
+            {mode === 'reset'
+              ? 'Enter your email, reset key (ADMIN_RESET_KEY), and a new password to regain access.'
+              : 'Keep your closet, sizes, saved memories, and daily outfits synced privately in one workspace.'}
           </p>
 
           <div className="flex gap-2 mb-6" role="tablist" aria-label="Account mode">
@@ -145,6 +154,16 @@ export function AuthPage({ onAuthSuccess, onToast }) {
               onClick={() => { setMode('register'); setError(''); }}
             >
               Create account
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={mode === 'reset'}
+              className="ed-chip"
+              data-active={mode === 'reset'}
+              onClick={() => { setMode('reset'); setError(''); }}
+            >
+              Reset password
             </button>
           </div>
 
@@ -178,17 +197,46 @@ export function AuthPage({ onAuthSuccess, onToast }) {
               />
             </div>
 
+            {mode === 'reset' && (
+              <div>
+                <label htmlFor="auth-reset-key" className="block text-[13px] text-[#4f5d6d] mb-1">Reset key</label>
+                <input
+                  id="auth-reset-key"
+                  type="password"
+                  className="ed-input"
+                  value={resetKey}
+                  onChange={(e) => setResetKey(e.target.value)}
+                  placeholder="Your ADMIN_RESET_KEY"
+                  autoComplete="off"
+                  required
+                />
+              </div>
+            )}
+
             <div>
-              <label htmlFor="auth-pass" className="block text-[13px] text-[#4f5d6d] mb-1">Password</label>
+              <div className="flex items-center justify-between mb-1">
+                <label htmlFor="auth-pass" className="block text-[13px] text-[#4f5d6d]">
+                  {mode === 'reset' ? 'New password' : 'Password'}
+                </label>
+                {mode === 'login' && (
+                  <button
+                    type="button"
+                    onClick={() => { setMode('reset'); setError(''); }}
+                    className="ed-link text-[12px]"
+                  >
+                    Forgot password?
+                  </button>
+                )}
+              </div>
               <input
                 id="auth-pass"
                 type="password"
                 className="ed-input"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === 'register' ? 'At least 8 characters' : 'Your password'}
+                placeholder={mode === 'login' ? 'Your password' : 'At least 8 characters'}
                 autoComplete={mode === 'login' ? 'current-password' : 'new-password'}
-                minLength={mode === 'register' ? 8 : 1}
+                minLength={mode === 'login' ? 1 : 8}
                 required
               />
             </div>
@@ -196,7 +244,7 @@ export function AuthPage({ onAuthSuccess, onToast }) {
             {error && <p className="text-[13px] text-[#8f2d26]" role="alert">{error}</p>}
 
             <button type="submit" className="btn-primary w-full" disabled={busy}>
-              {busy ? 'Please wait...' : mode === 'login' ? 'Sign in' : 'Create account'}
+              {busy ? 'Please wait...' : mode === 'login' ? 'Sign in' : mode === 'reset' ? 'Reset password & sign in' : 'Create account'}
             </button>
           </form>
 

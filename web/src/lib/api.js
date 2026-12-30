@@ -26,6 +26,8 @@ export const api = {
   me: () => request('/auth/me'),
   register: (body) => request('/auth/register', { method: 'POST', body }),
   login: (body) => request('/auth/login', { method: 'POST', body }),
+  resetPassword: (body) => request('/auth/reset-password', { method: 'POST', body }),
+  changePassword: (body) => request('/auth/change-password', { method: 'POST', body }),
   demo: () => request('/auth/demo', { method: 'POST' }),
   logout: () => request('/auth/logout', { method: 'POST' }),
 

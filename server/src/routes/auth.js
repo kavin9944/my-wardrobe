@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import { z } from 'zod';
 import { getStore, formatProfile } from '../store/index.js';
-import { hashPassword, verifyPassword } from '../crypto.js';
+import { hashPassword, hashToken, verifyPassword } from '../crypto.js';
 import {
   SESSION_COOKIE,
   clearSessionCookie,
@@ -28,6 +28,23 @@ const loginSchema = z.object({
   email: z.string().trim().email('Please enter a valid email address.'),
   password: z.string().min(1, 'Please enter your password.'),
 });
+
+const resetPasswordSchema = z.object({
+  email: z.string().trim().email('Please enter a valid email address.').max(120),
+  resetKey: z.string().trim().min(1, 'Please enter your reset key.').max(256),
+  newPassword: z.string().min(8, 'New password must be at least 8 characters.').max(128),
+});
+
+const changePasswordSchema = z.object({
+  currentPassword: z.string().min(1, 'Please enter your current password.'),
+  newPassword: z.string().min(8, 'New password must be at least 8 characters.').max(128),
+});
+
+function timingSafeMatch(a, b) {
+  const bufA = Buffer.from(hashToken(a), 'hex');
+  const bufB = Buffer.from(hashToken(b), 'hex');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
 
 async function getUserProfilesSummary(userId) {
   const store = getStore();
@@ -131,6 +148,55 @@ router.post('/login', authLimiter, async (req, res) => {
     user: { id: row.id, email: row.email, isDemo: Boolean(row.is_demo), createdAt: row.created_at },
     profiles: await getUserProfilesSummary(row.id),
   });
+});
+
+router.post('/reset-password', authLimiter, async (req, res) => {
+  const configuredKey = String(process.env.ADMIN_RESET_KEY || '').trim();
+  if (configuredKey.length < 8) {
+    return res.status(503).json({
+      error: 'Password reset key is not configured. Set ADMIN_RESET_KEY (8+ characters) in Render → Environment to enable resets.',
+    });
+  }
+  const parsed = resetPasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid reset request.' });
+  }
+  if (!timingSafeMatch(parsed.data.resetKey, configuredKey)) {
+    return res.status(403).json({ error: 'Invalid reset key.' });
+  }
+  const email = parsed.data.email.toLowerCase();
+  const store = getStore();
+  const row = await store.getUserByEmail(email);
+  if (!row) {
+    return res.status(404).json({ error: 'No account found with that email.' });
+  }
+  await store.updateUserPassword(row.id, hashPassword(parsed.data.newPassword));
+  const { token, expires } = await createSession(row.id);
+  setSessionCookie(res, token, expires);
+
+  return res.json({
+    authenticated: true,
+    user: { id: row.id, email: row.email, isDemo: Boolean(row.is_demo), createdAt: row.created_at },
+    profiles: await getUserProfilesSummary(row.id),
+  });
+});
+
+router.post('/change-password', authLimiter, async (req, res) => {
+  const user = await getUserFromRequest(req);
+  if (!user) {
+    return res.status(401).json({ error: 'Please sign in to continue.' });
+  }
+  const parsed = changePasswordSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid password data.' });
+  }
+  const store = getStore();
+  const row = await store.getUserById(user.id);
+  if (!row || !verifyPassword(parsed.data.currentPassword, row.password_hash)) {
+    return res.status(401).json({ error: 'Current password is incorrect.' });
+  }
+  await store.updateUserPassword(user.id, hashPassword(parsed.data.newPassword));
+  return res.json({ ok: true });
 });
 
 router.post('/demo', authLimiter, async (req, res) => {

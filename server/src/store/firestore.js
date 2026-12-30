@@ -10,7 +10,7 @@
 // and filtering in memory - datasets are small, so no Firestore indexes are
 // required.
 import { initializeApp, getApps, cert } from 'firebase-admin/app';
-import { getFirestore } from 'firebase-admin/firestore';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -116,6 +116,9 @@ export function makeFirestoreStore() {
     async getUserById(id) {
       return rowFromDoc(await docRef('users', id).get());
     },
+    async updateUserPassword(id, password_hash) {
+      await docRef('users', id).update({ password_hash });
+    },
 
     // ----- sessions -----
     async createSession({ token_hash, user_id, expires_at, created_at }) {
@@ -163,8 +166,8 @@ export function makeFirestoreStore() {
 
     // ----- profiles -----
     async getProfiles(userId) {
-      const snap = await collectionRef('profiles').where('user_id', '==', userId).orderBy('created_at').get();
-      const rows = rowsFromSnapshot(snap);
+      const snap = await collectionRef('profiles').where('user_id', '==', userId).get();
+      const rows = rowsFromSnapshot(snap).sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
       // piece_count per profile
       const out = [];
       for (const row of rows) {
@@ -208,8 +211,8 @@ export function makeFirestoreStore() {
 
     // ----- garments -----
     async getGarments(profileId) {
-      const snap = await collectionRef('garments').where('profile_id', '==', profileId).orderBy('created_at', 'desc').get();
-      return rowsFromSnapshot(snap);
+      const snap = await collectionRef('garments').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
     },
     async getGarment(id, profileId) {
       const row = rowFromDoc(await docRef('garments', id).get());
@@ -227,13 +230,13 @@ export function makeFirestoreStore() {
       await docRef('garments', id).delete();
     },
     async incrementGarmentWear(id, profileId, now) {
-      await docRef('garments', id).update({ wear_count: firestoreDb().FieldValue.increment(1), last_worn_at: now });
+      await docRef('garments', id).update({ wear_count: FieldValue.increment(1), last_worn_at: now });
     },
 
     // ----- memories -----
     async getMemories(profileId) {
-      const snap = await collectionRef('memories').where('profile_id', '==', profileId).orderBy('created_at', 'desc').get();
-      return rowsFromSnapshot(snap);
+      const snap = await collectionRef('memories').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap).sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
     },
     async createMemory({ id, profile_id, note, source, created_at }) {
       await docRef('memories', id).set({ id, profile_id, note, source, created_at });
@@ -244,27 +247,29 @@ export function makeFirestoreStore() {
 
     // ----- ai_connections -----
     async getAiConnection(profileId, provider) {
-      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).where('provider', '==', provider).limit(1).get();
-      if (snap.empty) return null;
-      return rowFromDoc(snap.docs[0]);
+      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap).find((r) => r.provider === provider) || null;
     },
     async getAiConnectionAny(profileId) {
-      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).where('status', '==', 'connected').limit(1).get();
-      if (snap.empty) return null;
-      return rowFromDoc(snap.docs[0]);
+      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap).find((r) => r.status === 'connected') || null;
     },
     async createOrUpdateAiConnection(fields) {
       const id = `ai_${fields.profile_id}_${fields.provider}`;
       await docRef('ai_connections', id).set(flattenFields({ ...fields, id }), { merge: true });
     },
     async deleteAiConnection(profileId, provider) {
-      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).where('provider', '==', provider).limit(1).get();
-      for (const doc of snap.docs) await doc.ref.delete();
+      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).get();
+      for (const doc of snap.docs) {
+        if (doc.data()?.provider === provider) await doc.ref.delete();
+      }
     },
     async updateAiConnectionLastTested(profileId, provider, status, lastTestedAt) {
-      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).where('provider', '==', provider).limit(1).get();
+      const snap = await collectionRef('ai_connections').where('profile_id', '==', profileId).get();
       for (const doc of snap.docs) {
-        await doc.ref.update({ status, last_tested_at: lastTestedAt });
+        if (doc.data()?.provider === provider) {
+          await doc.ref.update({ status, last_tested_at: lastTestedAt });
+        }
       }
     },
 
@@ -277,8 +282,8 @@ export function makeFirestoreStore() {
       return rowFromDoc(await docRef('daily_outfits', id).get());
     },
     async getDailyOutfits(profileId, start, end) {
-      const snap = await collectionRef('daily_outfits').where('profile_id', '==', profileId).orderBy('outfit_date', 'asc').get();
-      let rows = rowsFromSnapshot(snap);
+      const snap = await collectionRef('daily_outfits').where('profile_id', '==', profileId).get();
+      let rows = rowsFromSnapshot(snap).sort((a, b) => String(a.outfit_date || '').localeCompare(String(b.outfit_date || '')));
       if (start && end) {
         rows = rows.filter((r) => r.outfit_date >= start && r.outfit_date <= end);
       }
@@ -298,8 +303,8 @@ export function makeFirestoreStore() {
 
     // ----- stylist_messages -----
     async getStylistMessages(profileId) {
-      const snap = await collectionRef('stylist_messages').where('profile_id', '==', profileId).orderBy('created_at', 'asc').get();
-      return rowsFromSnapshot(snap);
+      const snap = await collectionRef('stylist_messages').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap).sort((a, b) => String(a.created_at || '').localeCompare(String(b.created_at || '')));
     },
     async createStylistMessage({ id, profile_id, role, content, outfits_json, missing_items_json, created_at }) {
       await docRef('stylist_messages', id).set({ id, profile_id, role, content, outfits_json, missing_items_json, created_at });
@@ -321,8 +326,10 @@ export function makeFirestoreStore() {
 
     // ----- wear_history -----
     async getWearHistory(profileId) {
-      const snap = await collectionRef('wear_history').where('profile_id', '==', profileId).orderBy('created_at', 'desc').limit(30).get();
-      return rowsFromSnapshot(snap);
+      const snap = await collectionRef('wear_history').where('profile_id', '==', profileId).get();
+      return rowsFromSnapshot(snap)
+        .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
+        .slice(0, 30);
     },
     async createWearHistory({ id, profile_id, outfit_date, garment_ids_json, occasion, created_at }) {
       await docRef('wear_history', id).set({ id, profile_id, outfit_date, garment_ids_json, occasion, created_at });
