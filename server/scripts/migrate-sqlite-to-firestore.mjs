@@ -13,13 +13,13 @@
 // be reconnected on the live app via You → Your AI → Gemini → Connect).
 
 import { createApp } from '../src/index.js';
-import { getDb, resetDbHandle, formatProfile, formatGarment, safeJsonParse } from '../db.js';
-import { getStore, resetStoreHandle, resolveBackend } from '../store/index.js';
+import { getDb, resetDbHandle, formatProfile, formatGarment, safeJsonParse } from '../src/db.js';
+import { getStore, resetStoreHandle, resolveBackend } from '../src/store/index.js';
 import {
   isCloudinaryConfigured,
   uploadDataUrlToCloudinary,
   deleteFromCloudinary,
-} from '../services/cloudinary.js';
+} from '../src/services/cloudinary.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -37,8 +37,8 @@ function log(msg) {
 }
 
 async function main() {
-  // Force SQLite for reading the source DB
-  process.env.DB_BACKEND = 'sqlite';
+  // Read all source data via SQLite (getDb() always uses node:sqlite regardless of DB_BACKEND)
+  process.env.DB_BACKEND = 'auto';
   resetStoreHandle();
   resetDbHandle();
 
@@ -65,7 +65,7 @@ async function main() {
   log(`Memories: ${memories.length}, Daily outfits: ${dailyOutfits.length}, Stylist messages: ${stylistMessages.length}`);
   log(`Wear history: ${wearHistory.length}, Capture sessions: ${captureSessions.length}, AI connections: ${aiConnections.length}`);
 
-  // Switch to Firestore for writing
+  // Switch to Firestore for writing (uses FIREBASE_CREDENTIALS_JSON env var or root serviceAccountKey.json)
   if (resolveBackend() !== 'firestore') {
     console.error('Firestore backend not active. Set FIREBASE_CREDENTIALS_JSON or place server/serviceAccountKey.json.');
     process.exit(1);

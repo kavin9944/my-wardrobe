@@ -21,7 +21,7 @@ import { makeSqliteStore } from './sqlite.js';
 import { makeFirestoreStore } from './firestore.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVICE_KEY_PATH = path.resolve(__dirname, '..', 'serviceAccountKey.json');
+const SERVICE_KEY_PATH = path.resolve(__dirname, '..', '..', '..', 'serviceAccountKey.json');
 
 let _store = null;
 let _backend = null;

@@ -16,7 +16,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const SERVICE_KEY_PATH = path.resolve(__dirname, '..', 'serviceAccountKey.json');
+const SERVICE_KEY_PATH = path.resolve(__dirname, '..', '..', '..', 'serviceAccountKey.json');
 
 let _db = null;
 
