@@ -578,7 +578,7 @@ export async function ensureDemoAccount(store = getStore()) {
     content: 'Something more relaxed',
     outfits_json: '[]',
     missing_items_json: '[]',
-    created_at: now,
+    created_at: new Date(Date.now() - 2000).toISOString(),
   });
 
   await store.createStylistMessage({
@@ -601,7 +601,7 @@ export async function ensureDemoAccount(store = getStore()) {
       },
     ]),
     missing_items_json: JSON.stringify([]),
-    created_at: new Date(Date.now() + 1000).toISOString(),
+    created_at: new Date(Date.now() - 1000).toISOString(),
   });
 
   // Seed today's initial outfit featuring the signature look inspired by the reel

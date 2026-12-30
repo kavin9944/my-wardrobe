@@ -222,23 +222,35 @@ router.post('/:id/garments/analyze-photo', requireOwnedProfile, analyzeLimiter, 
     if (!row?.image_path) {
       return res.status(404).json({ error: 'No stored photo found for this piece.' });
     }
-    let fullPath = null;
-    if (row.image_path.startsWith('/uploads/')) {
-      const candidate = path.resolve(config.uploadsDir, path.basename(row.image_path));
-      if (candidate.startsWith(path.resolve(config.uploadsDir))) fullPath = candidate;
-    } else if (row.image_path.startsWith('/images/')) {
-      const imagesRoot = path.resolve(config.webDistDir, 'images');
-      const fallbackRoot = path.resolve(config.rootDir, 'web/public/images');
-      const base = path.basename(row.image_path);
-      const distCandidate = path.resolve(imagesRoot, base);
-      const pubCandidate = path.resolve(fallbackRoot, base);
-      if (distCandidate.startsWith(imagesRoot) && fs.existsSync(distCandidate)) fullPath = distCandidate;
-      else if (pubCandidate.startsWith(fallbackRoot) && fs.existsSync(pubCandidate)) fullPath = pubCandidate;
+    if (row.image_path.startsWith('https://res.cloudinary.com/')) {
+      try {
+        const remoteRes = await fetch(row.image_path, { signal: AbortSignal.timeout(8000) });
+        if (!remoteRes.ok) {
+          return res.status(404).json({ error: 'Stored cloud photo could not be fetched.' });
+        }
+        buffer = Buffer.from(await remoteRes.arrayBuffer());
+      } catch {
+        return res.status(502).json({ error: 'Could not download stored cloud photo for analysis.' });
+      }
+    } else {
+      let fullPath = null;
+      if (row.image_path.startsWith('/uploads/')) {
+        const candidate = path.resolve(config.uploadsDir, path.basename(row.image_path));
+        if (candidate.startsWith(path.resolve(config.uploadsDir))) fullPath = candidate;
+      } else if (row.image_path.startsWith('/images/')) {
+        const imagesRoot = path.resolve(config.webDistDir, 'images');
+        const fallbackRoot = path.resolve(config.rootDir, 'web/public/images');
+        const base = path.basename(row.image_path);
+        const distCandidate = path.resolve(imagesRoot, base);
+        const pubCandidate = path.resolve(fallbackRoot, base);
+        if (distCandidate.startsWith(imagesRoot) && fs.existsSync(distCandidate)) fullPath = distCandidate;
+        else if (pubCandidate.startsWith(fallbackRoot) && fs.existsSync(pubCandidate)) fullPath = pubCandidate;
+      }
+      if (!fullPath || !fs.existsSync(fullPath)) {
+        return res.status(404).json({ error: 'Stored photo file could not be read.' });
+      }
+      buffer = fs.readFileSync(fullPath);
     }
-    if (!fullPath || !fs.existsSync(fullPath)) {
-      return res.status(404).json({ error: 'Stored photo file could not be read.' });
-    }
-    buffer = fs.readFileSync(fullPath);
     detected = detectImageType(buffer);
     if (!detected) {
       return res.status(400).json({ error: 'Stored photo is not a supported image format.' });
@@ -381,7 +393,7 @@ router.patch('/:id/garments/:gid', requireOwnedProfile, async (req, res) => {
   }
 
   const nextCategory = d.category ?? row.category;
-  const nextFabric = d.fabric !== undefined ? d.fabric : row.fabric;
+  const nextFabric = nextCategory === 'shoes' ? null : (d.fabric !== undefined ? d.fabric : row.fabric);
   const simpleRule = getDefaultStyleAndFormality(nextCategory, nextFabric);
   const nextStyleTags = d.styleTags
     ? JSON.stringify(d.styleTags)

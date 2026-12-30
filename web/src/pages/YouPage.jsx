@@ -207,9 +207,13 @@ export function YouPage({ profile, onProfileUpdated, onRefreshAuth, onLogout, on
   };
 
   const handleDeleteProfile = async () => {
-    await api.deleteProfile(profile.id);
-    await onRefreshAuth();
-    navigate('/profiles');
+    try {
+      await api.deleteProfile(profile.id);
+      await onRefreshAuth();
+      navigate('/profiles');
+    } catch (err) {
+      onToast?.(err?.message || 'Could not delete profile.');
+    }
   };
 
   return (

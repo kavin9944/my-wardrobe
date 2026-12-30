@@ -17,10 +17,25 @@ function todayDateStr() {
   return getLocalDateStr(new Date());
 }
 
-function tomorrowDateStr() {
+function resolveClientTodayDateStr(req) {
+  const raw = String(req?.headers?.['x-local-date'] || req?.query?.date || '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return raw;
+  return todayDateStr();
+}
+
+function tomorrowDateStr(baseDateStr = null) {
+  if (baseDateStr && /^\d{4}-\d{2}-\d{2}$/.test(baseDateStr)) {
+    return addDaysToDateStr(baseDateStr, 1);
+  }
   const d = new Date();
   d.setDate(d.getDate() + 1);
   return getLocalDateStr(d);
+}
+
+function shoeMatchesDayRule(shoe, pant, dateStr, top) {
+  if (!shoe) return false;
+  const wantCasual = isCasualOutfitDay(dateStr) || top?.category === 'tshirt' || (pant ? isJeanFabric(pant.fabric) : false);
+  return wantCasual ? !isFormalShoe(shoe) : isFormalShoe(shoe);
 }
 
 function isTopOrTshirt(cat = '') {
@@ -89,8 +104,9 @@ function formatTomorrowResponse(row, garmentsMap) {
   };
 }
 
-async function ensureTomorrowOutfitRow(profileRow, store) {
-  const tDate = tomorrowDateStr();
+async function ensureTomorrowOutfitRow(profileRow, store, baseTodayStr = null) {
+  const todayStr = baseTodayStr || todayDateStr();
+  const tDate = tomorrowDateStr(todayStr);
   let existing = await store.getDailyOutfit(profileRow.id, tDate);
 
   const garments = (await store.getGarments(profileRow.id)).map(formatGarment);
@@ -99,13 +115,16 @@ async function ensureTomorrowOutfitRow(profileRow, store) {
   const cleanTops = garments.filter((g) => isTopOrTshirt(g.category) && g.status === 'clean');
   const cleanPants = garments.filter((g) => g.category === 'bottom' && g.status === 'clean');
 
-  // Keep existing locked-in/valid pair ONLY if it obeys the day-of-week top & pant rules (and attach matching shoe if missing)
+  // Keep existing locked-in/valid pair ONLY if it obeys the day-of-week top, pant & shoe rules
   if (existing) {
     const ids = safeJsonParse(existing.garment_ids_json, []);
     const shirt = ids.map((id) => byId.get(id)).find((g) => g && isTopOrTshirt(g.category) && g.status === 'clean');
     const pant = ids.map((id) => byId.get(id)).find((g) => g && g.category === 'bottom' && g.status === 'clean');
     const shoe = ids.map((id) => byId.get(id)).find((g) => g && g.category === 'shoes' && g.status === 'clean');
-    if (shirt && pant && topMatchesDayRule(shirt, cleanTops, tDate) && pantMatchesDayRule(pant, cleanPants, tDate)) {
+    const wantCasual = isCasualOutfitDay(tDate) || shirt?.category === 'tshirt' || (pant ? isJeanFabric(pant.fabric) : false);
+    const hasRuleShoeInCloset = cleanShoes.some((sh) => (wantCasual ? !isFormalShoe(sh) : isFormalShoe(sh)));
+    const shoeOk = !hasRuleShoeInCloset || (shoe && shoeMatchesDayRule(shoe, pant, tDate, shirt));
+    if (shirt && pant && topMatchesDayRule(shirt, cleanTops, tDate) && pantMatchesDayRule(pant, cleanPants, tDate) && shoeOk) {
       if (!shoe && cleanShoes.length > 0) {
         const matched = matchShoeForPant(cleanShoes, pant, [], [], isCasualOutfitDay(tDate) || shirt?.category === 'tshirt');
         const nextIds = [shirt.id, pant.id, matched.id];
@@ -117,7 +136,7 @@ async function ensureTomorrowOutfitRow(profileRow, store) {
     }
   }
 
-  const todayRow = await store.getDailyOutfit(profileRow.id, todayDateStr());
+  const todayRow = await store.getDailyOutfit(profileRow.id, todayStr);
   const todayIds = todayRow ? safeJsonParse(todayRow.garment_ids_json, []) : [];
 
   const pick = pickTomorrowPair({ garments, todayIds, randomize: false, targetDate: tDate });
@@ -186,29 +205,33 @@ function hydrateDailyOutfit(row, garmentsMap) {
   };
 }
 
-async function ensureTodayOutfit(profileRow, store) {
-  const dateStr = todayDateStr();
+async function ensureTodayOutfit(profileRow, store, overrideDateStr = null) {
+  const dateStr = overrideDateStr || todayDateStr();
   let existing = await store.getDailyOutfit(profileRow.id, dateStr);
 
   const garments = (await store.getGarments(profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
 
-  // Return existing row only if it contains valid garments, obeys the Thursday-only Jean rule, and attaches matching shoe
+  // Return existing row only if it contains valid garments, is clean (unless already worn), obeys the day-of-week rules, and attaches matching shoe
   if (existing) {
-    const savedIds = safeJsonParse(existing.garment_ids_json, []).filter((gid) => byId.has(gid));
-    if (savedIds.length > 0 || garments.length === 0) {
-      const savedItems = savedIds.map((gid) => byId.get(gid)).filter(Boolean);
+    const rawSavedIds = safeJsonParse(existing.garment_ids_json, []);
+    const savedIds = rawSavedIds.filter((gid) => byId.has(gid));
+    const savedItems = savedIds.map((gid) => byId.get(gid)).filter(Boolean);
+    const isWorn = existing.status === 'worn';
+    const allClean = isWorn || (savedIds.length === rawSavedIds.length && savedItems.every((g) => g.status === 'clean'));
+    if (allClean && (savedIds.length > 0 || garments.length === 0)) {
       const hasShoe = savedItems.some((g) => g.category === 'shoes');
       const savedTop = savedItems.find((g) => isTopOrTshirt(g.category));
       const savedPant = savedItems.find((g) => g.category === 'bottom');
       const cleanTopsAll = garments.filter((g) => isTopOrTshirt(g.category) && g.status === 'clean');
       const cleanPantsAll = garments.filter((g) => g.category === 'bottom' && g.status === 'clean');
       const dayRuleOk =
-        (!savedTop || topMatchesDayRule(savedTop, cleanTopsAll, dateStr)) &&
-        (!savedPant || pantMatchesDayRule(savedPant, cleanPantsAll, dateStr));
+        isWorn ||
+        ((!savedTop || topMatchesDayRule(savedTop, cleanTopsAll, dateStr)) &&
+          (!savedPant || pantMatchesDayRule(savedPant, cleanPantsAll, dateStr)));
       if (dayRuleOk) {
         const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
-        if (!hasShoe && savedPant && cleanShoes.length > 0) {
+        if (!isWorn && !hasShoe && savedPant && cleanShoes.length > 0) {
           const matched = matchShoeForPant(cleanShoes, savedPant, [], [], isCasualOutfitDay(dateStr) || savedTop?.category === 'tshirt');
           const nextIds = [...savedIds, matched.id];
           const nextRat = `${String(existing.rationale || '').replace(/\.$/, '')} Paired with ${matched.name}.`;
@@ -373,7 +396,8 @@ async function resolveWeatherEssentials(profileRow, store, weather, dateStr) {
 
 router.get('/:id/today', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const row = await ensureTodayOutfit(req.profileRow, store);
+  const todayStr = resolveClientTodayDateStr(req);
+  const row = await ensureTodayOutfit(req.profileRow, store, todayStr);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
   const outfit = hydrateDailyOutfit(row, byId);
@@ -411,7 +435,7 @@ router.get('/:id/today', requireOwnedProfile, async (req, res) => {
 
 router.get('/:id/calendar/plan', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const todayStr = todayDateStr();
+  const todayStr = resolveClientTodayDateStr(req);
   const rawStart = String(req.query.start || todayStr);
   const start = /^\d{4}-\d{2}-\d{2}$/.test(rawStart) ? rawStart : todayStr;
   const rawDays = Number(req.query.days || 7);
@@ -446,7 +470,7 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
   const parsed = schema.safeParse(req.body || {});
   if (!parsed.success) return res.status(400).json({ error: 'Invalid calendar auto-fill options.' });
 
-  const todayStr = todayDateStr();
+  const todayStr = resolveClientTodayDateStr(req);
   const start = parsed.data.start || todayStr;
   const count = parsed.data.days || 7;
   const overwriteSaved = Boolean(parsed.data.overwriteSaved);
@@ -473,8 +497,9 @@ router.post('/:id/calendar/plan/auto-fill', requireOwnedProfile, async (req, res
   );
   const rowByDate = new Map(existingRows.map((r) => [r.outfit_date, r]));
 
-  // Skip Sunday holidays and only fill unlocked upcoming days (or overwrite when requested)
+  // Skip past dates and Sunday holidays, and only fill unlocked upcoming days (or overwrite when requested)
   const targetDates = dates.filter((dateStr) => {
+    if (dateStr < todayStr) return false;
     if (isSundayHoliday(dateStr)) return false;
     const row = rowByDate.get(dateStr);
     if (!row) return true;
@@ -633,7 +658,10 @@ router.post('/:id/calendar/plan/:date/shuffle', requireOwnedProfile, async (req,
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     return res.status(400).json({ error: 'Invalid date format (use YYYY-MM-DD).' });
   }
-  const todayStr = todayDateStr();
+  if (isSundayHoliday(dateStr)) {
+    return res.status(400).json({ error: 'Sunday is a relaxed holiday and is skipped automatically.' });
+  }
+  const todayStr = resolveClientTodayDateStr(req);
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
@@ -695,7 +723,10 @@ router.post('/:id/calendar/plan/:date/save', requireOwnedProfile, async (req, re
   if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
     return res.status(400).json({ error: 'Invalid date format (use YYYY-MM-DD).' });
   }
-  const todayStr = todayDateStr();
+  if (isSundayHoliday(dateStr)) {
+    return res.status(400).json({ error: 'Sunday is a relaxed holiday and cannot be locked.' });
+  }
+  const todayStr = resolveClientTodayDateStr(req);
   const existing = await store.getDailyOutfit(req.profileRow.id, dateStr);
   if (!existing) {
     return res.status(404).json({ error: 'No outfit planned for this date yet. Shuffle or auto-fill first.' });
@@ -710,11 +741,12 @@ router.post('/:id/calendar/plan/:date/save', requireOwnedProfile, async (req, re
 
 router.get('/:id/tomorrow', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const row = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const todayStr = resolveClientTodayDateStr(req);
+  const row = await ensureTomorrowOutfitRow(req.profileRow, store, todayStr);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const byId = new Map(garments.map((g) => [g.id, g]));
   const profile = formatProfile(req.profileRow);
-  const weather = await getForecastForProfile(profile);
+  const weather = await getForecastForProfile(profile, { dayOffset: 1 });
   const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, row.outfit_date);
   return res.json({
     tomorrow: {
@@ -747,9 +779,10 @@ function recordRecentTomorrowShoe(profileId, ids = [], cleanShoes = []) {
 
 router.post('/:id/tomorrow/shuffle', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const todayStr = resolveClientTodayDateStr(req);
+  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store, todayStr);
   const currentIds = safeJsonParse(currentRow.garment_ids_json, []);
-  const todayRow = await store.getDailyOutfit(req.profileRow.id, todayDateStr());
+  const todayRow = await store.getDailyOutfit(req.profileRow.id, todayStr);
   const todayIds = todayRow ? safeJsonParse(todayRow.garment_ids_json, []) : [];
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
   const cleanShoes = garments.filter((g) => g.category === 'shoes' && g.status === 'clean');
@@ -775,12 +808,22 @@ router.post('/:id/tomorrow/shuffle', requireOwnedProfile, async (req, res) => {
 
   const updated = await store.getDailyOutfitById(currentRow.id);
   const byId = new Map(garments.map((g) => [g.id, g]));
-  return res.json({ tomorrow: formatTomorrowResponse(updated, byId) });
+  const profile = formatProfile(req.profileRow);
+  const weather = await getForecastForProfile(profile, { dayOffset: 1 });
+  const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, updated.outfit_date);
+  return res.json({
+    tomorrow: {
+      ...formatTomorrowResponse(updated, byId),
+      isHoliday: isSundayHoliday(updated.outfit_date),
+      essentials,
+    },
+  });
 });
 
 router.post('/:id/tomorrow/save', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store);
+  const todayStr = resolveClientTodayDateStr(req);
+  const currentRow = await ensureTomorrowOutfitRow(req.profileRow, store, todayStr);
   const requestedIds = Array.isArray(req.body?.garmentIds) ? req.body.garmentIds.filter(Boolean) : [];
   const finalIds = requestedIds.length >= 2 && requestedIds.length <= 3 ? requestedIds : safeJsonParse(currentRow.garment_ids_json, []);
   if (finalIds.length < 2) {
@@ -799,12 +842,22 @@ router.post('/:id/tomorrow/save', requireOwnedProfile, async (req, res) => {
 
   const updated = await store.getDailyOutfitById(currentRow.id);
   const garmentsMap = new Map(garments.map((g) => [g.id, g]));
-  return res.json({ tomorrow: formatTomorrowResponse(updated, garmentsMap) });
+  const profile = formatProfile(req.profileRow);
+  const weather = await getForecastForProfile(profile, { dayOffset: 1 });
+  const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, updated.outfit_date);
+  return res.json({
+    tomorrow: {
+      ...formatTomorrowResponse(updated, garmentsMap),
+      isHoliday: isSundayHoliday(updated.outfit_date),
+      essentials,
+    },
+  });
 });
 
 router.post('/:id/today/regenerate', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const currentRow = await ensureTodayOutfit(req.profileRow, store);
+  const todayStr = resolveClientTodayDateStr(req);
+  const currentRow = await ensureTodayOutfit(req.profileRow, store, todayStr);
   const profile = formatProfile(req.profileRow);
   const weather = await getForecastForProfile(profile);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
@@ -900,7 +953,26 @@ router.post('/:id/today/regenerate', requireOwnedProfile, async (req, res) => {
   });
 
   const updated = await store.getDailyOutfitById(currentRow.id);
-  return res.json({ outfit: hydrateDailyOutfit(updated, byId), weather });
+  const outfit = hydrateDailyOutfit(updated, byId);
+  const essentials = await resolveWeatherEssentials(req.profileRow, store, weather, updated.outfit_date);
+  weather.essentials = essentials;
+  outfit.weather = {
+    summary: weather.summary,
+    tempMin: weather.tempMin,
+    tempMax: weather.tempMax,
+    isWet: weather.isWet,
+    live: Boolean(weather.live),
+    stale: Boolean(weather.stale),
+    source: weather.source || 'open-meteo',
+    fetchedAt: weather.fetchedAt || null,
+    day_splits: weather.day_splits || null,
+    essentials,
+    hotAfternoon: Boolean(weather.hotAfternoon),
+    tempSwing: Boolean(weather.tempSwing),
+    morningRain: Boolean(weather.morningRain),
+    eveningCommuteRain: Boolean(weather.eveningCommuteRain),
+  };
+  return res.json({ outfit, weather });
 });
 
 router.post('/:id/today/pin', requireOwnedProfile, async (req, res) => {
@@ -909,7 +981,7 @@ router.post('/:id/today/pin', requireOwnedProfile, async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Garment ID required.' });
 
   const store = getStore();
-  const row = await ensureTodayOutfit(req.profileRow, store);
+  const row = await ensureTodayOutfit(req.profileRow, store, resolveClientTodayDateStr(req));
   const pinned = new Set(safeJsonParse(row.pinned_ids_json, []));
   if (pinned.has(parsed.data.garmentId)) pinned.delete(parsed.data.garmentId);
   else pinned.add(parsed.data.garmentId);
@@ -927,7 +999,7 @@ router.post('/:id/today/occasions', requireOwnedProfile, async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: 'Invalid occasions list.' });
 
   const store = getStore();
-  const row = await ensureTodayOutfit(req.profileRow, store);
+  const row = await ensureTodayOutfit(req.profileRow, store, resolveClientTodayDateStr(req));
   await store.updateDailyOutfit(row.id, { occasions_json: JSON.stringify(parsed.data.occasions), updated_at: new Date().toISOString() });
   const updated = await store.getDailyOutfitById(row.id);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);
@@ -937,7 +1009,7 @@ router.post('/:id/today/occasions', requireOwnedProfile, async (req, res) => {
 
 router.post('/:id/today/wear', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const row = await ensureTodayOutfit(req.profileRow, store);
+  const row = await ensureTodayOutfit(req.profileRow, store, resolveClientTodayDateStr(req));
   const now = new Date().toISOString();
   const gIds = safeJsonParse(row.garment_ids_json, []);
 
@@ -971,7 +1043,14 @@ router.post('/:id/today/wear', requireOwnedProfile, async (req, res) => {
 
 router.post('/:id/today/undo', requireOwnedProfile, async (req, res) => {
   const store = getStore();
-  const row = await ensureTodayOutfit(req.profileRow, store);
+  const row = await ensureTodayOutfit(req.profileRow, store, resolveClientTodayDateStr(req));
+  if (row.status === 'worn') {
+    const wornIds = safeJsonParse(row.garment_ids_json, []);
+    for (const gid of wornIds) {
+      await store.decrementGarmentWear(gid, req.profileRow.id);
+    }
+    await store.deleteLatestWearHistoryForDate(req.profileRow.id, row.outfit_date);
+  }
   await store.updateDailyOutfit(row.id, { status: 'suggested', updated_at: new Date().toISOString() });
   const updated = await store.getDailyOutfitById(row.id);
   const garments = (await store.getGarments(req.profileRow.id)).map(formatGarment);

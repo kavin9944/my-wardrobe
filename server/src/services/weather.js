@@ -24,7 +24,7 @@ function getHourFromIso(ts) {
   return m ? Number(m[1]) : -1;
 }
 
-export function buildDaySplitsFromHourly(hourly) {
+export function buildDaySplitsFromHourly(hourly, { targetDate = null } = {}) {
   if (!hourly || !Array.isArray(hourly.time) || !Array.isArray(hourly.temperature_2m)) {
     return {
       day_splits: null,
@@ -35,10 +35,31 @@ export function buildDaySplitsFromHourly(hourly) {
     };
   }
 
-  const times = hourly.time;
-  const temps = hourly.temperature_2m;
-  const precips = Array.isArray(hourly.precipitation_probability) ? hourly.precipitation_probability : [];
-  const codes = Array.isArray(hourly.weather_code) ? hourly.weather_code : [];
+  let times = hourly.time;
+  let temps = hourly.temperature_2m;
+  let precips = Array.isArray(hourly.precipitation_probability) ? hourly.precipitation_probability : [];
+  let codes = Array.isArray(hourly.weather_code) ? hourly.weather_code : [];
+
+  if (targetDate) {
+    const prefix = `${targetDate}T`;
+    const filteredIdx = [];
+    for (let i = 0; i < times.length; i += 1) {
+      if (String(times[i] || '').startsWith(prefix)) filteredIdx.push(i);
+    }
+    if (filteredIdx.length === 0) {
+      return {
+        day_splits: null,
+        hotAfternoon: false,
+        tempSwing: false,
+        morningRain: false,
+        eveningCommuteRain: false,
+      };
+    }
+    times = filteredIdx.map((i) => times[i]);
+    temps = filteredIdx.map((i) => temps[i]);
+    precips = filteredIdx.map((i) => precips[i] ?? 0);
+    codes = filteredIdx.map((i) => codes[i] ?? 1);
+  }
 
   const sliceWindow = (targetHours, label, timeLabel, pickMaxTemp = false) => {
     const indices = [];
@@ -159,7 +180,7 @@ export function buildWeatherEssentials(weather) {
     });
   }
 
-  if (afternoonTemp >= 32 || weather.hotAfternoon) {
+  if (afternoonTemp >= 32) {
     items.push({
       kind: 'sun',
       item: 'Sunglasses & water',
@@ -191,7 +212,7 @@ export async function geocodeTown(town) {
   }
 }
 
-async function fetchWttrBackup(lat, lon, resolvedName) {
+async function fetchWttrBackup(lat, lon, resolvedName, dayOffset = 0) {
   try {
     const target = typeof lat === 'number' && typeof lon === 'number'
       ? `${lat.toFixed(4)},${lon.toFixed(4)}`
@@ -203,7 +224,7 @@ async function fetchWttrBackup(lat, lon, resolvedName) {
       return null;
     }
     const data = await res.json();
-    const day = data?.weather?.[0];
+    const day = data?.weather?.[dayOffset];
     const hourly = Array.isArray(day?.hourly) ? day.hourly : [];
     if (!day || hourly.length === 0) return null;
 
@@ -241,6 +262,8 @@ async function fetchWttrBackup(lat, lon, resolvedName) {
       live: true,
       stale: false,
       source: 'wttr.in',
+      dayOffset,
+      forecastDate: day.date || null,
       fetchedAt: new Date().toISOString(),
       day_splits: { morning, afternoon, evening },
       hotAfternoon: afternoon.temp >= 30,
@@ -255,9 +278,10 @@ async function fetchWttrBackup(lat, lon, resolvedName) {
   }
 }
 
-export async function getForecastForProfile(profile) {
+export async function getForecastForProfile(profile, { dayOffset = 0 } = {}) {
   const town = String(profile?.town || 'Bengaluru').trim();
-  const cacheKey = `${town.toLowerCase()}:${profile?.latitude ?? ''}:${profile?.longitude ?? ''}`;
+  const offset = Math.max(0, Math.min(6, Math.trunc(Number(dayOffset) || 0)));
+  const cacheKey = `${town.toLowerCase()}:${profile?.latitude ?? ''}:${profile?.longitude ?? ''}:d${offset}`;
   const hit = cache.get(cacheKey);
   const ttl = hit?.value?.live ? CACHE_TTL_MS : FALLBACK_CACHE_TTL_MS;
   if (hit && Date.now() - hit.ts < ttl) {
@@ -279,18 +303,20 @@ export async function getForecastForProfile(profile) {
 
   if (typeof lat === 'number' && typeof lon === 'number') {
     try {
-      const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max&hourly=temperature_2m,precipitation_probability,weather_code&timezone=auto&forecast_days=1`;
+      const forecastDays = Math.max(1, offset + 1);
+      const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max&hourly=temperature_2m,precipitation_probability,weather_code&timezone=auto&forecast_days=${forecastDays}`;
       const res = await fetch(url, { headers: WEATHER_HEADERS, signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const data = await res.json();
         const d = data?.daily;
-        if (d && Array.isArray(d.temperature_2m_min) && d.temperature_2m_min.length > 0) {
-          const min = Math.round(d.temperature_2m_min[0]);
-          const max = Math.round(d.temperature_2m_max[0]);
-          const code = Number(d.weathercode?.[0] ?? 1);
-          const precip = Number(d.precipitation_probability_max?.[0] ?? 0);
+        if (d && Array.isArray(d.temperature_2m_min) && d.temperature_2m_min.length > offset) {
+          const min = Math.round(d.temperature_2m_min[offset]);
+          const max = Math.round(d.temperature_2m_max[offset]);
+          const code = Number(d.weathercode?.[offset] ?? 1);
+          const precip = Number(d.precipitation_probability_max?.[offset] ?? 0);
+          const targetDate = Array.isArray(d.time) ? d.time[offset] || null : null;
           const mapped = wmoToDescription(code);
-          const splitInfo = buildDaySplitsFromHourly(data?.hourly);
+          const splitInfo = buildDaySplitsFromHourly(data?.hourly, { targetDate });
           const isWet = mapped.isWet || precip >= 50 || splitInfo.morningRain || splitInfo.eveningCommuteRain;
           const desc = isWet && !mapped.isWet ? 'chance of rain' : mapped.label;
           const baseValue = {
@@ -306,6 +332,8 @@ export async function getForecastForProfile(profile) {
             live: true,
             stale: false,
             source: 'open-meteo',
+            dayOffset: offset,
+            forecastDate: targetDate,
             fetchedAt: new Date().toISOString(),
             day_splits: splitInfo.day_splits,
             hotAfternoon: splitInfo.hotAfternoon,
@@ -314,7 +342,7 @@ export async function getForecastForProfile(profile) {
             eveningCommuteRain: splitInfo.eveningCommuteRain,
           };
           const value = { ...baseValue, essentials: buildWeatherEssentials(baseValue) };
-          console.log(`[dayrack:weather] Open-Meteo live ok for "${resolvedName}": ${value.summary}`);
+          console.log(`[dayrack:weather] Open-Meteo live ok for "${resolvedName}" (d+${offset}): ${value.summary}`);
           cache.set(cacheKey, { ts: Date.now(), value });
           return value;
         }
@@ -330,7 +358,7 @@ export async function getForecastForProfile(profile) {
   }
 
   // Backup live weather source when Open-Meteo rate-limits Render's shared cloud IP (HTTP 429) or times out
-  const backup = await fetchWttrBackup(lat, lon, resolvedName);
+  const backup = await fetchWttrBackup(lat, lon, resolvedName, offset);
   if (backup) {
     console.log(`[dayrack:weather] wttr.in live ok for "${resolvedName}": ${backup.summary}`);
     cache.set(cacheKey, { ts: Date.now(), value: backup });
@@ -360,6 +388,8 @@ export async function getForecastForProfile(profile) {
         live: false,
         stale: false,
         source: 'fallback',
+        dayOffset: offset,
+        forecastDate: null,
         fetchedAt: new Date().toISOString(),
         day_splits: null,
         hotAfternoon: false,
@@ -380,6 +410,8 @@ export async function getForecastForProfile(profile) {
         live: false,
         stale: false,
         source: 'fallback',
+        dayOffset: offset,
+        forecastDate: null,
         fetchedAt: new Date().toISOString(),
         day_splits: null,
         hotAfternoon: false,

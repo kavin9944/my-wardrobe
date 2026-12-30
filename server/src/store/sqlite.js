@@ -106,6 +106,8 @@ export function makeSqliteStore() {
     deleteGarment: (id, profileId) => db().prepare('DELETE FROM garments WHERE id = ? AND profile_id = ?').run(id, profileId),
     incrementGarmentWear: (id, profileId, now) =>
       db().prepare('UPDATE garments SET wear_count = wear_count + 1, last_worn_at = ? WHERE id = ? AND profile_id = ?').run(now, id, profileId),
+    decrementGarmentWear: (id, profileId) =>
+      db().prepare('UPDATE garments SET wear_count = MAX(0, wear_count - 1) WHERE id = ? AND profile_id = ?').run(id, profileId),
 
     // ----- memories -----
     getMemories: (profileId) =>
@@ -216,6 +218,15 @@ export function makeSqliteStore() {
       db().prepare('SELECT * FROM wear_history WHERE profile_id = ? ORDER BY created_at DESC LIMIT 30').all(profileId),
     createWearHistory: ({ id, profile_id, outfit_date, garment_ids_json, occasion, created_at }) =>
       db().prepare('INSERT INTO wear_history (id, profile_id, outfit_date, garment_ids_json, occasion, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, profile_id, outfit_date, garment_ids_json, occasion, created_at),
+    deleteLatestWearHistoryForDate: (profileId, outfitDate) => {
+      const latest = db()
+        .prepare('SELECT id FROM wear_history WHERE profile_id = ? AND outfit_date = ? ORDER BY created_at DESC LIMIT 1')
+        .get(profileId, outfitDate);
+      if (latest?.id) {
+        return db().prepare('DELETE FROM wear_history WHERE id = ?').run(latest.id);
+      }
+      return { changes: 0 };
+    },
 
     // ----- capture_sessions -----
     getCaptureSession: (id, userId) => db().prepare('SELECT * FROM capture_sessions WHERE id = ? AND user_id = ?').get(id, userId),

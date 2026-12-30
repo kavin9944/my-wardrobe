@@ -1,9 +1,12 @@
+import { getLocalDateStr } from '@shared/styles.js';
+
 const API_BASE = '/api';
 
 async function request(path, options = {}) {
   const res = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
     headers: {
+      'X-Local-Date': getLocalDateStr(),
       ...(options.body ? { 'Content-Type': 'application/json' } : {}),
       ...(options.headers || {}),
     },

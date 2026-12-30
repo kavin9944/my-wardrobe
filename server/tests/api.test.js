@@ -7,10 +7,15 @@ import path from 'node:path';
 
 // Point database & uploads to isolated temp directory before loading server modules
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dayrack-test-'));
+process.env.DB_BACKEND = 'sqlite';
 process.env.DATABASE_PATH = path.join(tmpDir, 'test.sqlite');
 process.env.UPLOADS_DIR = path.join(tmpDir, 'uploads');
 process.env.DAYRACK_SECRET = 'test-secret-key-for-automated-suite-1234567890';
 process.env.ENABLE_DEMO_ACCOUNT = 'true';
+// Keep automated tests isolated from local .env Cloudinary credentials
+process.env.CLOUDINARY_CLOUD_NAME = '';
+process.env.CLOUDINARY_API_KEY = '';
+process.env.CLOUDINARY_API_SECRET = '';
 
 const { createApp } = await import('../src/index.js');
 const { getDb, resetDbHandle } = await import('../src/db.js');
@@ -21,10 +26,11 @@ const { extractTodayHints } = await import('../src/services/calendar.js');
 const { generateOutfits, buildStylistReply, extractBannedColors, parsePromptIntent, computeWardrobeGaps, formatLearnedSummary } = await import('../src/services/stylistEngine.js');
 const { encryptSecret, decryptSecret, maskApiKey } = await import('../src/crypto.js');
 const { STYLE_OPTIONS, FABRIC_OPTIONS, SIMPLE_CATEGORY_OPTIONS, SIMPLE_FABRIC_OPTIONS, getDefaultStyleAndFormality, getLocalDateStr, inferGarmentMetadata, resolveColorHex, normalizeColorName, deltaE2000, rgbToLab, nearestPerceptualColor } = await import('../../shared/styles.js');
-const { buildDaySplitsFromHourly } = await import('../src/services/weather.js');
+const { buildDaySplitsFromHourly, buildWeatherEssentials, getForecastForProfile } = await import('../src/services/weather.js');
 const { analyzeGarmentPhotoWithGemini, pickContrastOutfitWithGemini, planCalendarWithGemini, sanitizeModelName } = await import('../src/services/aiProviders.js');
 const { getLanAddresses } = await import('../src/network.js');
 const { pickTomorrowPair } = await import('../src/services/tomorrowPicker.js');
+const { createSession, SESSION_COOKIE } = await import('../src/auth.js');
 
 const db = getDb();
 const store = getStore();
@@ -36,12 +42,13 @@ const { port } = server.address();
 const baseUrl = `http://127.0.0.1:${port}`;
 
 let cookieHeader = '';
-async function req(method, urlPath, body) {
+async function req(method, urlPath, body, extraHeaders = {}) {
   const res = await fetch(`${baseUrl}${urlPath}`, {
     method,
     headers: {
       ...(body ? { 'Content-Type': 'application/json' } : {}),
       ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      ...extraHeaders,
     },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -51,6 +58,29 @@ async function req(method, urlPath, body) {
   }
   const data = await res.json().catch(() => null);
   return { status: res.status, data };
+}
+
+async function createIsolatedUserSession(email, profileName) {
+  const now = new Date().toISOString();
+  const userId = `usr_${Math.random().toString(36).slice(2, 12)}`;
+  const profileId = `prof_${Math.random().toString(36).slice(2, 12)}`;
+  await store.createUser({ id: userId, email, password_hash: 'firebase_google_only', is_demo: 0, created_at: now });
+  await store.createProfile({
+    id: profileId,
+    user_id: userId,
+    name: profileName,
+    wear_type: 'Menswear',
+    styles_json: JSON.stringify(['Smart casual']),
+    town: 'Bengaluru',
+    latitude: 12.9716,
+    longitude: 77.5946,
+    onboarded: 0,
+    created_at: now,
+    updated_at: now,
+  });
+  const { token } = await createSession(userId);
+  cookieHeader = `${SESSION_COOKIE}=${token}`;
+  return { userId, profileId };
 }
 
 test.after(() => {
@@ -251,13 +281,8 @@ test('API end-to-end: health, auth, demo, profiles, garments CRUD, today, stylis
   const delMem = await req('DELETE', `/api/profiles/${arjunId}/memory/${memObj.id}`);
   assert.equal(delMem.status, 200);
 
-  // 11. Registration + tenant isolation
-  const reg = await req('POST', '/api/auth/register', {
-    email: 'isolated@dayrack.example',
-    password: 'StrongPassword!234',
-    name: 'Nikhil',
-  });
-  assert.equal(reg.status, 201);
+  // 11. Separate user session + tenant isolation (password registration removed in favor of Firebase Auth)
+  await createIsolatedUserSession('isolated@dayrack.example', 'Nikhil');
   const forbidden = await req('GET', `/api/profiles/${arjunId}`);
   assert.equal(forbidden.status, 404);
 });
@@ -318,14 +343,8 @@ test('Formal wear end-to-end workflow: validation, seed, search, auto-tag, outfi
   assert.equal(meeraFormalSearch.status, 200);
   assert.ok(meeraFormalSearch.data.garments.length >= 2);
 
-  // Create fresh user with all 9 styles including Formal wear + invalid style rejection
-  const reg = await req('POST', '/api/auth/register', {
-    email: 'formaluser@dayrack.example',
-    password: 'StrongPassword!567',
-    name: 'Riya',
-  });
-  assert.equal(reg.status, 201);
-  const pid = reg.data.profiles[0].id;
+  // Create fresh isolated user with all 9 styles including Formal wear + invalid style rejection
+  const { profileId: pid } = await createIsolatedUserSession('formaluser@dayrack.example', 'Riya');
 
   const badStyle = await req('PATCH', `/api/profiles/${pid}`, { styles: ['NotARealStyle'] });
   assert.equal(badStyle.status, 400);
@@ -1096,7 +1115,7 @@ test('AI model sanitizer & Calendar plan API: auto-fill, shuffle, lock/unlock, n
   await req('POST', `/api/profiles/${pid}/garments`, { name: 'Black Formal Shoe', category: 'shoes', color: 'black', formality: 3, styleTags: ['Formal wear'] });
   await req('POST', `/api/profiles/${pid}/garments`, { name: 'Brown & Tan Sneaker', category: 'shoes', color: 'brown', formality: 1, styleTags: ['Smart casual'] });
 
-  const fill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7 });
+  const fill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7 }, { 'X-Local-Date': '2026-12-28' });
   assert.equal(fill.status, 200);
   // Sunday (2027-01-03) is a holiday and skipped during auto-fill -> 6 working days planned
   assert.equal(fill.data.filledCount, 6);
@@ -1109,20 +1128,292 @@ test('AI model sanitizer & Calendar plan API: auto-fill, shuffle, lock/unlock, n
   assert.equal(byDate.get('2027-01-03').styleLabel, 'Holiday');
 
   // Lock in Thursday, confirm re-running auto-fill preserves locked day (5 remaining working days)
-  const lockRes = await req('POST', `/api/profiles/${pid}/calendar/plan/2026-12-31/save`, { locked: true });
+  const lockRes = await req('POST', `/api/profiles/${pid}/calendar/plan/2026-12-31/save`, { locked: true }, { 'X-Local-Date': '2026-12-28' });
   assert.equal(lockRes.status, 200);
   assert.equal(lockRes.data.day.status, 'saved');
   const lockedIds = lockRes.data.day.garmentIds;
 
-  const refill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7, overwriteSaved: false });
+  const refill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7, overwriteSaved: false }, { 'X-Local-Date': '2026-12-28' });
   assert.equal(refill.status, 200);
   assert.equal(refill.data.filledCount, 5);
   assert.deepEqual(refill.data.days.find((d) => d.date === '2026-12-31').garmentIds, lockedIds);
 
   // Shuffle single date
-  const shuf = await req('POST', `/api/profiles/${pid}/calendar/plan/2026-12-28/shuffle`);
+  const shuf = await req('POST', `/api/profiles/${pid}/calendar/plan/2026-12-28/shuffle`, undefined, { 'X-Local-Date': '2026-12-28' });
   assert.equal(shuf.status, 200);
   assert.equal(shuf.data.day.styleLabel, 'Formal');
 
   await req('DELETE', `/api/profiles/${pid}`);
+});
+
+test('Functional audit regressions: Tomorrow essentials, Today undo/regenerate, Sunday guard, past-date guard, shoe fabric/style, 32C sun threshold', async () => {
+  // 1. Weather essentials 32C threshold (not triggered at 30C)
+  const warm30 = buildWeatherEssentials({ tempMin: 24, tempMax: 30, hotAfternoon: true, isWet: false, day_splits: { morning: { temp: 24, rainChance: 0 }, afternoon: { temp: 30, rainChance: 0 }, evening: { temp: 27, rainChance: 0 } } });
+  assert.ok(!warm30.some((e) => e.kind === 'sun'), '30C should not trigger Sunglasses & water');
+  const hot32 = buildWeatherEssentials({ tempMin: 24, tempMax: 32, hotAfternoon: true, isWet: false, day_splits: { morning: { temp: 24, rainChance: 0 }, afternoon: { temp: 32, rainChance: 0 }, evening: { temp: 28, rainChance: 0 } } });
+  assert.ok(hot32.some((e) => e.kind === 'sun'), '32C must trigger Sunglasses & water');
+
+  // 2. Setup fresh profile with full Mon-Sat wardrobe
+  await req('POST', '/api/auth/demo');
+  const prof = await req('POST', '/api/profiles', { name: 'AuditReg', wearType: 'Menswear', styles: ['Formal wear'], town: 'Tiruppur' });
+  assert.equal(prof.status, 201);
+  const pid = prof.data.profile.id;
+
+  const gShirt1 = await req('POST', `/api/profiles/${pid}/garments`, { name: 'White Cotton Shirt', category: 'top', color: 'white', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Sky Cotton Shirt', category: 'top', color: 'sky', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Black Cotton Pant', category: 'bottom', color: 'black', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Charcoal Cotton Pant', category: 'bottom', color: 'charcoal', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Indigo Jean Pant', category: 'bottom', color: 'indigo', fabric: 'Jean' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Black Formal Derby', category: 'shoes', color: 'black', formality: 4, styleTags: ['Formal wear'] });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'White Casual Sneaker', category: 'shoes', color: 'white', formality: 2, styleTags: ['Casual'] });
+
+  // 3. Today regenerate returns enriched weather & essentials
+  const mondayHeaders = { 'X-Local-Date': '2026-12-28' };
+  const todayRes = await req('GET', `/api/profiles/${pid}/today`, undefined, mondayHeaders);
+  assert.equal(todayRes.status, 200);
+  assert.equal(todayRes.data.outfit.date, '2026-12-28');
+  const regenRes = await req('POST', `/api/profiles/${pid}/today/regenerate`, undefined, mondayHeaders);
+  assert.equal(regenRes.status, 200);
+  assert.ok(Array.isArray(regenRes.data.outfit.weather.essentials), 'Regenerate must include weather.essentials');
+  assert.ok('source' in regenRes.data.outfit.weather, 'Regenerate must include enriched weather metadata');
+
+  // 4. Today Wear -> Undo reverts wear_count and wear_history
+  const wornIds = regenRes.data.outfit.garmentIds;
+  const beforeList = await req('GET', `/api/profiles/${pid}/garments`);
+  const beforeCounts = new Map(beforeList.data.garments.map((g) => [g.id, g.wearCount]));
+  const wearRes = await req('POST', `/api/profiles/${pid}/today/wear`, undefined, mondayHeaders);
+  assert.equal(wearRes.status, 200);
+  assert.equal(wearRes.data.outfit.status, 'worn');
+  const histAfterWear = await store.getWearHistory(pid);
+  assert.equal(histAfterWear.length, 1);
+
+  const undoRes = await req('POST', `/api/profiles/${pid}/today/undo`, undefined, mondayHeaders);
+  assert.equal(undoRes.status, 200);
+  assert.equal(undoRes.data.outfit.status, 'suggested');
+  const afterUndoList = await req('GET', `/api/profiles/${pid}/garments`);
+  for (const gid of wornIds) {
+    const g = afterUndoList.data.garments.find((item) => item.id === gid);
+    assert.equal(g.wearCount, beforeCounts.get(gid), `Undo must revert wearCount for ${gid}`);
+  }
+  const histAfterUndo = await store.getWearHistory(pid);
+  assert.equal(histAfterUndo.length, 0, 'Undo must remove today wear_history entry');
+
+  // 5. Tomorrow shuffle & save preserve essentials and isHoliday
+  const tomGet = await req('GET', `/api/profiles/${pid}/tomorrow`, undefined, mondayHeaders);
+  assert.equal(tomGet.status, 200);
+  assert.equal(tomGet.data.tomorrow.date, '2026-12-29');
+  assert.ok(Array.isArray(tomGet.data.tomorrow.essentials));
+  const tomShuf = await req('POST', `/api/profiles/${pid}/tomorrow/shuffle`, undefined, mondayHeaders);
+  assert.equal(tomShuf.status, 200);
+  assert.ok(Array.isArray(tomShuf.data.tomorrow.essentials), 'Tomorrow shuffle must preserve essentials');
+  assert.equal(typeof tomShuf.data.tomorrow.isHoliday, 'boolean');
+  const tomSave = await req('POST', `/api/profiles/${pid}/tomorrow/save`, {}, mondayHeaders);
+  assert.equal(tomSave.status, 200);
+  assert.equal(tomSave.data.tomorrow.status, 'saved');
+  assert.ok(Array.isArray(tomSave.data.tomorrow.essentials), 'Tomorrow save must preserve essentials');
+  assert.equal(typeof tomSave.data.tomorrow.isHoliday, 'boolean');
+
+  // 6. Calendar Sunday holiday guard & past-date guard
+  const sunShuf = await req('POST', `/api/profiles/${pid}/calendar/plan/2027-01-03/shuffle`, undefined, mondayHeaders);
+  assert.equal(sunShuf.status, 400);
+  const sunSave = await req('POST', `/api/profiles/${pid}/calendar/plan/2027-01-03/save`, { locked: true }, mondayHeaders);
+  assert.equal(sunSave.status, 400);
+  const pastFill = await req('POST', `/api/profiles/${pid}/calendar/plan/auto-fill`, { start: '2026-12-28', days: 7 }, { 'X-Local-Date': '2026-12-30' });
+  assert.equal(pastFill.status, 200);
+  // Dec 28 & 29 are past relative to Dec 30; Jan 3 is Sunday -> 4 upcoming days (Dec 30, 31, Jan 1, Jan 2)
+  assert.equal(pastFill.data.filledCount, 4);
+
+  // 7. Wardrobe PATCH to shoes clears fabric to null
+  const patchToShoes = await req('PATCH', `/api/profiles/${pid}/garments/${gShirt1.data.garment.id}`, { category: 'shoes' });
+  assert.equal(patchToShoes.status, 200);
+  assert.equal(patchToShoes.data.garment.category, 'shoes');
+  assert.equal(patchToShoes.data.garment.fabric, null);
+
+  // 8. Phone Camera Companion: uploading shoes with shoeStyle stores null fabric and Casual style
+  const capStart = await req('POST', '/api/capture-sessions', { profileId: pid });
+  assert.equal(capStart.status, 201);
+  const validPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  const capUp = await req('POST', `/api/capture/${capStart.data.token}/upload`, {
+    imageDataUrl: validPng,
+    name: 'Tan Loafers',
+    category: 'shoes',
+    color: 'brown',
+    shoeStyle: 'Casual',
+  });
+  assert.equal(capUp.status, 201);
+  assert.equal(capUp.data.garment.fabric, null);
+  assert.ok(capUp.data.garment.styleTags.includes('Casual'));
+  const capRevoke = await req('DELETE', `/api/capture-sessions/${capStart.data.sessionId}`);
+  assert.equal(capRevoke.status, 200);
+
+  await req('DELETE', `/api/profiles/${pid}`);
+});
+
+test('Laundry regeneration for Today suggested outfit (while worn stays intact) and Day-2 forecast slicing', async () => {
+  // (a) Today suggested regenerates when a garment is marked laundry; worn stays intact
+  await createIsolatedUserSession(`laundry-${Date.now()}@example.com`, 'LaundryTester');
+  const prof = await req('POST', '/api/profiles', { name: 'LaundryCase', wearType: 'Menswear', styles: ['Formal wear'], town: 'Coimbatore' });
+  assert.equal(prof.status, 201);
+  const pid = prof.data.profile.id;
+
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'White Formal Shirt', category: 'top', color: 'white', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Blue Formal Shirt', category: 'top', color: 'light blue', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Black Formal Pant', category: 'bottom', color: 'black', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Charcoal Formal Pant', category: 'bottom', color: 'charcoal', fabric: 'Cotton' });
+  await req('POST', `/api/profiles/${pid}/garments`, { name: 'Black Derby Shoe', category: 'shoes', color: 'black', formality: 4, styleTags: ['Formal wear'] });
+
+  const mondayHeaders = { 'X-Local-Date': '2026-12-28' };
+  const initialToday = await req('GET', `/api/profiles/${pid}/today`, undefined, mondayHeaders);
+  assert.equal(initialToday.status, 200);
+  assert.equal(initialToday.data.outfit.status, 'suggested');
+  const initialShirt = initialToday.data.outfit.garments.find((g) => g.category === 'top');
+  assert.ok(initialShirt, 'Initial Today outfit must include a shirt');
+
+  // Mark suggested shirt as laundry -> next GET /today must regenerate with clean pieces
+  const markDirty = await req('PATCH', `/api/profiles/${pid}/garments/${initialShirt.id}`, { status: 'laundry' });
+  assert.equal(markDirty.status, 200);
+  assert.equal(markDirty.data.garment.status, 'laundry');
+
+  const regenToday = await req('GET', `/api/profiles/${pid}/today`, undefined, mondayHeaders);
+  assert.equal(regenToday.status, 200);
+  assert.equal(regenToday.data.outfit.status, 'suggested');
+  assert.equal(regenToday.data.outfit.garmentIds.includes(initialShirt.id), false, 'Dirty shirt must be replaced in suggested outfit');
+  assert.ok(regenToday.data.outfit.garments.every((g) => g.status === 'clean'), 'All pieces in regenerated Today outfit must be clean');
+
+  // Mark Today outfit as worn, then move its shirt to laundry -> worn outfit must stay intact
+  const wearRes = await req('POST', `/api/profiles/${pid}/today/wear`, undefined, mondayHeaders);
+  assert.equal(wearRes.status, 200);
+  assert.equal(wearRes.data.outfit.status, 'worn');
+  const wornIds = [...wearRes.data.outfit.garmentIds];
+  const wornShirt = wearRes.data.outfit.garments.find((g) => g.category === 'top');
+  assert.ok(wornShirt);
+
+  const markWornShirtDirty = await req('PATCH', `/api/profiles/${pid}/garments/${wornShirt.id}`, { status: 'laundry' });
+  assert.equal(markWornShirtDirty.status, 200);
+
+  const afterWornDirty = await req('GET', `/api/profiles/${pid}/today`, undefined, mondayHeaders);
+  assert.equal(afterWornDirty.status, 200);
+  assert.equal(afterWornDirty.data.outfit.status, 'worn');
+  assert.deepEqual(afterWornDirty.data.outfit.garmentIds, wornIds, 'Worn Today outfit must remain intact when garments move to laundry');
+
+  await req('DELETE', `/api/profiles/${pid}`);
+
+  // (b) buildDaySplitsFromHourly & getForecastForProfile({ dayOffset: 1 }) slice Day-2 cleanly
+  const twoDayHourly = {
+    time: [
+      '2026-12-28T08:00', '2026-12-28T14:00', '2026-12-28T17:00',
+      '2026-12-29T08:00', '2026-12-29T14:00', '2026-12-29T17:00',
+    ],
+    temperature_2m: [22, 27, 25, 19, 33, 28],
+    precipitation_probability: [0, 5, 10, 15, 20, 75],
+    weather_code: [0, 1, 1, 2, 0, 61],
+  };
+
+  const day1Splits = buildDaySplitsFromHourly(twoDayHourly, { targetDate: '2026-12-28' });
+  assert.equal(day1Splits.day_splits.morning.temp, 22);
+  assert.equal(day1Splits.day_splits.afternoon.temp, 27);
+  assert.equal(day1Splits.day_splits.evening.rainChance, 10);
+  assert.equal(day1Splits.eveningCommuteRain, false);
+
+  const day2Splits = buildDaySplitsFromHourly(twoDayHourly, { targetDate: '2026-12-29' });
+  assert.equal(day2Splits.day_splits.morning.temp, 19);
+  assert.equal(day2Splits.day_splits.afternoon.temp, 33);
+  assert.equal(day2Splits.day_splits.evening.rainChance, 75);
+  assert.equal(day2Splits.hotAfternoon, true);
+  assert.equal(day2Splits.eveningCommuteRain, true);
+
+  const origFetch = globalThis.fetch;
+  const requestedUrls = [];
+  globalThis.fetch = async (url, opts) => {
+    const s = String(url);
+    requestedUrls.push(s);
+    if (s.includes('api.open-meteo.com/v1/forecast')) {
+      return new Response(
+        JSON.stringify({
+          daily: {
+            time: ['2026-12-28', '2026-12-29'],
+            temperature_2m_min: [22, 19],
+            temperature_2m_max: [27, 33],
+            weathercode: [1, 61],
+            precipitation_probability_max: [10, 75],
+          },
+          hourly: twoDayHourly,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(url, opts);
+  };
+  try {
+    const mockProfile = { town: 'DayOffsetTestCity', latitude: 11.1234, longitude: 77.1234 };
+    const todayForecast = await getForecastForProfile(mockProfile, { dayOffset: 0 });
+    const tomorrowForecast = await getForecastForProfile(mockProfile, { dayOffset: 1 });
+    assert.ok(requestedUrls.some((u) => u.includes('forecast_days=2')), 'dayOffset: 1 must request forecast_days=2');
+    assert.equal(todayForecast.forecastDate, '2026-12-28');
+    assert.equal(todayForecast.tempMax, 27);
+    assert.equal(todayForecast.isWet, false);
+    assert.equal(tomorrowForecast.forecastDate, '2026-12-29');
+    assert.equal(tomorrowForecast.dayOffset, 1);
+    assert.equal(tomorrowForecast.tempMin, 19);
+    assert.equal(tomorrowForecast.tempMax, 33);
+    assert.equal(tomorrowForecast.eveningCommuteRain, true);
+    assert.ok(tomorrowForecast.essentials.some((e) => e.kind === 'umbrella'), 'Tomorrow rainy forecast must include umbrella');
+    assert.ok(tomorrowForecast.essentials.some((e) => e.kind === 'sun'), 'Tomorrow 33C peak must include sun/water tip');
+    assert.ok(!todayForecast.essentials.some((e) => e.kind === 'umbrella'), 'Today dry forecast must not inherit tomorrow umbrella');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  // Verify wttr.in backup slices weather[1] when Open-Meteo fails for dayOffset: 1
+  globalThis.fetch = async (url, opts) => {
+    const s = String(url);
+    if (s.includes('api.open-meteo.com')) {
+      return new Response('rate limited', { status: 429 });
+    }
+    if (s.includes('wttr.in')) {
+      return new Response(
+        JSON.stringify({
+          weather: [
+            {
+              date: '2026-12-28',
+              mintempC: '22',
+              maxtempC: '28',
+              hourly: [
+                { time: '900', tempC: '24', chanceofrain: '0', weatherDesc: [{ value: 'Clear' }] },
+                { time: '1500', tempC: '28', chanceofrain: '0', weatherDesc: [{ value: 'Sunny' }] },
+                { time: '1800', tempC: '25', chanceofrain: '5', weatherDesc: [{ value: 'Clear' }] },
+              ],
+            },
+            {
+              date: '2026-12-29',
+              mintempC: '15',
+              maxtempC: '21',
+              hourly: [
+                { time: '900', tempC: '16', chanceofrain: '10', weatherDesc: [{ value: 'Cloudy' }] },
+                { time: '1500', tempC: '21', chanceofrain: '55', weatherDesc: [{ value: 'Rain' }] },
+                { time: '1800', tempC: '17', chanceofrain: '65', weatherDesc: [{ value: 'Light rain' }] },
+              ],
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }
+    return origFetch(url, opts);
+  };
+  try {
+    const backupTom = await getForecastForProfile(
+      { town: 'WttrDay2TestCity', latitude: 12.3456, longitude: 76.5432 },
+      { dayOffset: 1 }
+    );
+    assert.equal(backupTom.source, 'wttr.in');
+    assert.equal(backupTom.forecastDate, '2026-12-29');
+    assert.equal(backupTom.tempMin, 15);
+    assert.equal(backupTom.tempMax, 21);
+    assert.equal(backupTom.eveningCommuteRain, true);
+    assert.ok(backupTom.essentials.some((e) => e.kind === 'umbrella'));
+    assert.ok(backupTom.essentials.some((e) => e.kind === 'sweater'));
+  } finally {
+    globalThis.fetch = origFetch;
+  }
 });

@@ -163,13 +163,13 @@ export function makeFirestoreStore() {
       };
     },
     async deleteExpiredSessions() {
-      const now = new Date().toISOString();
-      const snap = await collectionRef('sessions').where('status', '==', 'active').get();
+      const snap = await collectionRef('sessions').get();
       const batch = firestoreDb().batch();
       let count = 0;
+      const nowMs = Date.now();
       for (const doc of snap.docs) {
         const row = rowFromDoc(doc);
-        if (row && new Date(row.expires_at).getTime() < Date.now()) {
+        if (row && new Date(row.expires_at).getTime() < nowMs) {
           batch.delete(doc.ref);
           count += 1;
         }
@@ -206,6 +206,24 @@ export function makeFirestoreStore() {
       await docRef('profiles', id).update(data);
     },
     async deleteProfile(id, userId) {
+      const childCollections = [
+        'garments',
+        'memories',
+        'ai_connections',
+        'daily_outfits',
+        'stylist_messages',
+        'tryon_renders',
+        'wear_history',
+        'capture_sessions',
+      ];
+      for (const col of childCollections) {
+        const snap = await collectionRef(col).where('profile_id', '==', id).get();
+        if (!snap.empty) {
+          const batch = firestoreDb().batch();
+          for (const doc of snap.docs) batch.delete(doc.ref);
+          await batch.commit();
+        }
+      }
       await docRef('profiles', id).delete();
     },
     async countGarments(profileId) {
@@ -245,6 +263,14 @@ export function makeFirestoreStore() {
     },
     async incrementGarmentWear(id, profileId, now) {
       await docRef('garments', id).update({ wear_count: FieldValue.increment(1), last_worn_at: now });
+    },
+    async decrementGarmentWear(id, profileId) {
+      const snap = await docRef('garments', id).get();
+      if (!snap.exists) return;
+      const row = snap.data();
+      if (row.profile_id !== profileId) return;
+      const nextCount = Math.max(0, Number(row.wear_count || 0) - 1);
+      await docRef('garments', id).update({ wear_count: nextCount });
     },
 
     // ----- memories -----
@@ -347,6 +373,15 @@ export function makeFirestoreStore() {
     },
     async createWearHistory({ id, profile_id, outfit_date, garment_ids_json, occasion, created_at }) {
       await docRef('wear_history', id).set({ id, profile_id, outfit_date, garment_ids_json, occasion, created_at });
+    },
+    async deleteLatestWearHistoryForDate(profileId, outfitDate) {
+      const snap = await collectionRef('wear_history').where('profile_id', '==', profileId).get();
+      const matches = rowsFromSnapshot(snap)
+        .filter((r) => r.outfit_date === outfitDate)
+        .sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')));
+      if (matches[0]?.id) {
+        await docRef('wear_history', matches[0].id).delete();
+      }
     },
 
     // ----- capture_sessions -----

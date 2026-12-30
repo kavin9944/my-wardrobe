@@ -4,6 +4,7 @@ import { Camera, CheckCircle2, RotateCcw, Send, SwitchCamera, Video } from 'luci
 import {
   SIMPLE_CATEGORY_OPTIONS,
   SIMPLE_FABRIC_OPTIONS,
+  SIMPLE_SHOE_STYLE_OPTIONS,
   displayCategoryLabel,
   getDefaultStyleAndFormality,
   normalizeColorName,
@@ -57,6 +58,7 @@ export function CapturePage() {
     color: 'navy',
     secondaryColor: '',
     fabric: 'Cotton',
+    shoeStyle: 'Formal',
   });
 
   const stopLiveStream = useCallback(() => {
@@ -262,13 +264,15 @@ export function CapturePage() {
     setError('');
     try {
       const cleanColor = normalizeColorName(meta.color) || 'navy';
+      const isShoes = meta.category === 'shoes';
       const res = await api.uploadCapturePhoto(token, {
         imageDataUrl: activeResult.dataUrl,
         name: meta.name.trim() || undefined,
         category: meta.category,
         color: cleanColor,
         secondaryColor: normalizeColorName(meta.secondaryColor) || undefined,
-        fabric: meta.fabric || null,
+        fabric: isShoes ? null : (meta.fabric || null),
+        shoeStyle: isShoes ? meta.shoeStyle : undefined,
       });
       setPhotoCount(res.photoCount || uploadedItems.length + 1);
       setUploadedItems((prev) => [res.garment, ...prev]);
@@ -468,31 +472,60 @@ export function CapturePage() {
               </div>
 
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <span className="text-[12px] text-[#4f5d6d]">Fabric</span>
-                  <span className="text-[12px] text-[#4f5d6d]">
-                    Style:{' '}
-                    <strong className="font-medium text-[#1b2e44]">
-                      {getDefaultStyleAndFormality(meta.category, meta.fabric).label}
-                    </strong>
-                  </span>
-                </div>
-                <div className="flex flex-wrap gap-1.5">
-                  {SIMPLE_FABRIC_OPTIONS.map((fab) => (
-                    <button
-                      key={fab}
-                      type="button"
-                      className="ed-chip min-h-[34px] text-[12.5px]"
-                      data-active={meta.fabric === fab}
-                      onClick={() => {
-                        touchedRef.current.fabric = true;
-                        setMeta((prev) => ({ ...prev, fabric: fab }));
-                      }}
-                    >
-                      {fab}
-                    </button>
-                  ))}
-                </div>
+                {meta.category === 'shoes' ? (
+                  <>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[12px] text-[#4f5d6d]">Style</span>
+                      <span className="text-[12px] text-[#4f5d6d]">
+                        Paired with:{' '}
+                        <strong className="font-medium text-[#1b2e44]">
+                          {meta.shoeStyle === 'Casual' ? 'Jean / Casual outfits' : 'Cotton / Formal outfits'}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SIMPLE_SHOE_STYLE_OPTIONS.map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          className="ed-chip min-h-[34px] text-[12.5px]"
+                          data-active={meta.shoeStyle === st}
+                          onClick={() => setMeta((prev) => ({ ...prev, shoeStyle: st }))}
+                        >
+                          {st}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex items-center justify-between mb-1.5">
+                      <span className="text-[12px] text-[#4f5d6d]">Fabric</span>
+                      <span className="text-[12px] text-[#4f5d6d]">
+                        Style:{' '}
+                        <strong className="font-medium text-[#1b2e44]">
+                          {getDefaultStyleAndFormality(meta.category, meta.fabric).label}
+                        </strong>
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {SIMPLE_FABRIC_OPTIONS.map((fab) => (
+                        <button
+                          key={fab}
+                          type="button"
+                          className="ed-chip min-h-[34px] text-[12.5px]"
+                          data-active={meta.fabric === fab}
+                          onClick={() => {
+                            touchedRef.current.fabric = true;
+                            setMeta((prev) => ({ ...prev, fabric: fab }));
+                          }}
+                        >
+                          {fab}
+                        </button>
+                      ))}
+                    </div>
+                  </>
+                )}
               </div>
             </div>
 

@@ -402,29 +402,40 @@ export function CalendarPage({ profile, onToast }) {
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={busyDay === activeDay.date || activeDay.garmentIds.length === 0 || activeDay.status === 'worn'}
-                onClick={() => handleToggleLock(activeDay)}
-                className="btn-primary min-h-[40px] px-4 text-[13.5px]"
-              >
-                {activeDay.status === 'saved' ? <Unlock size={14} /> : <Lock size={14} />}
-                {activeDay.status === 'saved' ? 'Unlock day' : 'Lock in outfit'}
-              </button>
-              <button
-                type="button"
-                disabled={busyDay === activeDay.date || activeDay.status === 'worn'}
-                onClick={() => handleShuffleDay(activeDay.date)}
-                className="btn-secondary min-h-[40px] px-4 text-[13.5px]"
-              >
-                <RefreshCw size={14} className={busyDay === activeDay.date ? 'animate-spin' : ''} />
-                Shuffle this day
-              </button>
-            </div>
+            {!activeDay.isHoliday && (
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={busyDay === activeDay.date || activeDay.garmentIds.length === 0 || activeDay.status === 'worn'}
+                  onClick={() => handleToggleLock(activeDay)}
+                  className="btn-primary min-h-[40px] px-4 text-[13.5px]"
+                >
+                  {activeDay.status === 'saved' ? <Unlock size={14} /> : <Lock size={14} />}
+                  {activeDay.status === 'saved' ? 'Unlock day' : 'Lock in outfit'}
+                </button>
+                <button
+                  type="button"
+                  disabled={busyDay === activeDay.date || activeDay.status === 'worn'}
+                  onClick={() => handleShuffleDay(activeDay.date)}
+                  className="btn-secondary min-h-[40px] px-4 text-[13.5px]"
+                >
+                  <RefreshCw size={14} className={busyDay === activeDay.date ? 'animate-spin' : ''} />
+                  Shuffle this day
+                </button>
+              </div>
+            )}
           </div>
 
-          {activeDay.garments.length === 0 ? (
+          {activeDay.isHoliday ? (
+            <div className="border border-dashed border-[#2b6b4f]/30 bg-[#f4f2ee] p-8 text-center">
+              <p className="text-[15px] font-medium text-[#2b6b4f]">
+                Sunday Holiday — relaxed day
+              </p>
+              <p className="text-[13.5px] text-[#4f5d6d] mt-1">
+                Sundays are skipped automatically during weekly auto-fill. Wear whatever feels comfortable.
+              </p>
+            </div>
+          ) : activeDay.garments.length === 0 ? (
             <div className="border border-dashed border-[#1b2e44]/22 bg-[#f4f2ee] p-8 text-center">
               <p className="text-[14px] text-[#4f5d6d] mb-3">
                 No outfit planned for this day yet.

@@ -47,14 +47,14 @@ const PREVIEW_TABS = {
   },
   closet: {
     title: 'Add clothes',
-    sub: '17 pieces catalogued across 6 categories.',
-    body: 'Drop flat-lay photos, paste a shop link, or type an item in. Plain backgrounds cut out automatically inside your browser.',
+    sub: 'Organized across 4 categories: Shirt, T-Shirt, Pant, and Shoes.',
+    body: 'Snap clothes with your phone camera, detect colours automatically with Gemini, and tag Cotton or Jean fabrics and Formal or Casual shoes.',
     items: HERO_SETS[1].items,
   },
-  stylist: {
-    title: 'Stylist',
-    sub: 'Asked: “Something more relaxed”',
-    body: 'Two warm pairings pulled from your clean rack, skipping yellow as saved in your profile memory.',
+  calendar: {
+    title: 'Week, planned',
+    sub: 'Rules apply automatically from Monday to Sunday.',
+    body: 'Formal Mon–Wed, Jeans Thu, Navy Polo Fri, Burgundy Polo Sat, and Sunday holiday — auto-filled with Gemini AI without back-to-back repeats.',
     items: HERO_SETS[2].items,
   },
 };
@@ -283,14 +283,14 @@ export function LandingPage({ user, onAuthSuccess, onToast }) {
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-10">
               <div>
                 <h2 id="ws-h" className="font-display text-[44px] md:text-[52px] leading-[1.02] text-[#1b2e44]">
-                  Four calm tabs for every morning
+                  Five calm tabs for every day
                 </h2>
-                <p className="mt-2 text-[16px] text-[#4f5d6d] max-w-[52ch]">
-                  Today suggests the look, Closet holds your garments, Stylist handles requests, and You keeps sizes, weather, and keys.
+                <p className="mt-2 text-[16px] text-[#4f5d6d] max-w-[56ch]">
+                  Today suggests the look, Tomorrow plans ahead, Calendar schedules your week, Closet holds your garments, and You keeps sizes, weather, and keys.
                 </p>
               </div>
               <div className="flex gap-2" role="tablist" aria-label="Workspace preview tabs">
-                {[['today', 'Today'], ['closet', 'Closet'], ['stylist', 'Stylist']].map(([id, label]) => (
+                {[['today', 'Today'], ['closet', 'Closet'], ['calendar', 'Calendar']].map(([id, label]) => (
                   <button
                     key={id}
                     type="button"
@@ -328,8 +328,8 @@ export function LandingPage({ user, onAuthSuccess, onToast }) {
                 </div>
               </div>
 
-              <div className="h-[46px] border-t border-[#1b2e44]/12 bg-[#eeecea] flex items-center justify-center gap-12 text-[13px]">
-                {['Today', 'Closet', 'Stylist', 'You'].map((label) => {
+              <div className="h-[46px] border-t border-[#1b2e44]/12 bg-[#eeecea] flex items-center justify-center gap-8 sm:gap-12 text-[13px]">
+                {['Today', 'Tomorrow', 'Calendar', 'Closet', 'You'].map((label) => {
                   const isActive = label.toLowerCase() === previewTab;
                   return (
                     <span
@@ -371,7 +371,7 @@ export function LandingPage({ user, onAuthSuccess, onToast }) {
                 {
                   icon: Sparkles,
                   title: 'Learns colours you like and skip',
-                  body: 'Feedback in Stylist chat updates your taste profile. Add explicit notes like “I never wear yellow” so banned colours stay out.',
+                  body: 'Tracks wear freshness and colour contrast automatically. Add explicit notes like “I never wear yellow” so banned colours stay out.',
                 },
                 {
                   icon: Calendar,
@@ -420,9 +420,9 @@ export function LandingPage({ user, onAuthSuccess, onToast }) {
               </div>
               <div>
                 <p className="font-mono-meta text-[13px] text-[#4f5d6d] mb-2">Step 03</p>
-                <h3 className="text-[20px] font-medium text-[#1b2e44] mb-2">Confirm, swap, or ask</h3>
+                <h3 className="text-[20px] font-medium text-[#1b2e44] mb-2">Confirm, shuffle, or plan ahead</h3>
                 <p className="text-[16px] text-[#4f5d6d]">
-                  Tap Wear this to log the outfit and increment wear counts, or ask the Stylist chat for a shift in mood.
+                  Tap Wear this to log the outfit and increment wear counts, save tomorrow&apos;s pair, or auto-fill the week in Calendar.
                 </p>
               </div>
             </div>

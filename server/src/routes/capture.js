@@ -87,9 +87,11 @@ async function lookupCaptureSessionByToken(rawToken) {
   return { ok: true, row: fresh };
 }
 
-async function revokeSessionRow(sessionId) {
+async function revokeSessionRow(sessionId, reason = 'revoked') {
   const store = getStore();
   await store.updateCaptureSession(sessionId, { status: 'revoked' });
+  emitCaptureEvent(sessionId, 'session_closed', { reason, sessionId });
+  closeCaptureStreams(sessionId);
 }
 
 // ---------------------------------------------------------------------------
@@ -315,6 +317,7 @@ const uploadSchema = z.object({
     .refine((v) => v === undefined || isValidFabric(v), {
       message: `Fabric must be one of: ${FABRIC_OPTIONS.join(', ')}.`,
     }),
+  shoeStyle: z.enum(['Formal', 'Casual']).optional(),
   noIron: z.boolean().optional(),
 });
 
@@ -372,8 +375,12 @@ capturePublicRoutes.post('/:token/upload', publicUploadLimiter, async (req, res)
             : inferred.category === 'bottom'
               ? 'bottom'
               : 'top';
-  const finalFabric = d.fabric !== undefined ? d.fabric : 'Cotton';
-  const simpleRule = getDefaultStyleAndFormality(finalCategory, finalFabric);
+  const finalFabric = finalCategory === 'shoes' ? null : (d.fabric !== undefined ? d.fabric : 'Cotton');
+  const simpleRule = finalCategory === 'shoes' && d.shoeStyle
+    ? (d.shoeStyle === 'Casual'
+      ? { styleTags: ['Casual'], formality: 2, label: 'Casual' }
+      : { styleTags: ['Formal wear'], formality: 4, label: 'Formal' })
+    : getDefaultStyleAndFormality(finalCategory, finalFabric);
   const finalNoIron = d.noIron !== undefined ? d.noIron : inferred.noIron;
 
   const gid = `gar_${crypto.randomUUID().slice(0, 14)}`;
