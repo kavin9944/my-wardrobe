@@ -1,0 +1,2 @@
+# Drop your generated Android APK here as: my-wardrobe.apk
+# Or set APK_DOWNLOAD_URL in Render / .env to redirect to a GitHub Release URL.

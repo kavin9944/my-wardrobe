@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
+import { Download } from 'lucide-react';
 import { api } from '../lib/api.js';
 import { CompanionPair } from '../components/MascotAvatars.jsx';
 
@@ -11,6 +12,14 @@ export function AuthPage({ onAuthSuccess, onToast }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  const [isMobileAndroid, setIsMobileAndroid] = useState(false);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined') return;
+    const ua = navigator.userAgent || '';
+    const isAndroidOrMobile = /Android/i.test(ua) || (/Mobile/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua));
+    setIsMobileAndroid(isAndroidOrMobile);
+  }, []);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -149,6 +158,22 @@ export function AuthPage({ onAuthSuccess, onToast }) {
               Open demo workspace
             </button>
           </div>
+
+          {isMobileAndroid && (
+            <div className="md:hidden mt-5 pt-5 border-t border-[#1b2e44]/12 max-w-[380px]">
+              <a
+                href="/download-apk"
+                className="btn-secondary w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-[14px]"
+                download="my-wardrobe.apk"
+              >
+                <Download size={16} />
+                Download as App (APK)
+              </a>
+              <p className="mt-2 text-[12px] text-[#4f5d6d] text-center">
+                Android only — allow &lsquo;Install from unknown sources&rsquo; if prompted.
+              </p>
+            </div>
+          )}
         </section>
 
         <aside className="md:col-span-6 flex flex-col items-center justify-center pt-6 md:pt-16">

@@ -6,6 +6,8 @@ server/data/*.sqlite*
 server/data/.local_secret
 server/uploads/*
 !server/uploads/.gitkeep
+server/downloads/*.apk
+!server/downloads/.gitkeep
 serviceAccountKey.json
 *firebase-adminsdk*.json
 firebase-credentials.json

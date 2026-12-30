@@ -65,6 +65,25 @@ export function createApp() {
     res.json({ status: 'ok', service: 'dayrack-api', timestamp: new Date().toISOString() });
   });
 
+  // Android APK download endpoint (serves local server/downloads/my-wardrobe.apk or redirects to APK_DOWNLOAD_URL)
+  app.get('/download-apk', (_req, res) => {
+    const externalUrl = String(process.env.APK_DOWNLOAD_URL || '').trim();
+    if (/^https?:\/\//i.test(externalUrl)) {
+      return res.redirect(302, externalUrl);
+    }
+    const downloadsDir = path.resolve(config.rootDir, 'server/downloads');
+    const apkPath = path.resolve(downloadsDir, 'my-wardrobe.apk');
+    if (apkPath.startsWith(downloadsDir) && fs.existsSync(apkPath)) {
+      res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+      res.setHeader('Content-Disposition', 'attachment; filename="my-wardrobe.apk"');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      return res.sendFile(apkPath);
+    }
+    return res.status(404).json({
+      error: 'Android APK not uploaded yet. Place my-wardrobe.apk in server/downloads/ or set APK_DOWNLOAD_URL.',
+    });
+  });
+
   // Safe uploaded assets serving
   app.use(
     '/uploads',
