@@ -14,20 +14,45 @@ export function AuthPage({ onAuthSuccess, onToast }) {
   const [busy, setBusy] = useState(false);
   const [isMobileAndroid, setIsMobileAndroid] = useState(false);
   const [apkStatus, setApkStatus] = useState({ checked: false, available: false });
+  const [installPrompt, setInstallPrompt] = useState(null);
   const [apkNotice, setApkNotice] = useState('');
 
   useEffect(() => {
-    if (typeof navigator === 'undefined') return;
+    if (typeof navigator === 'undefined') return undefined;
     const ua = navigator.userAgent || '';
     const isAndroidOrMobile = /Android/i.test(ua) || (/Mobile/i.test(ua) && !/iPhone|iPad|iPod/i.test(ua));
     setIsMobileAndroid(isAndroidOrMobile);
+
+    const onBeforeInstall = (e) => {
+      e.preventDefault();
+      setInstallPrompt(e);
+    };
+    window.addEventListener('beforeinstallprompt', onBeforeInstall);
+
     if (isAndroidOrMobile) {
       fetch('/api/apk-status')
         .then((r) => r.json())
         .then((data) => setApkStatus({ checked: true, available: Boolean(data?.available) }))
         .catch(() => setApkStatus({ checked: true, available: false }));
     }
+
+    return () => window.removeEventListener('beforeinstallprompt', onBeforeInstall);
   }, []);
+
+  const handleInstallPwa = async () => {
+    if (!installPrompt) return;
+    setApkNotice('');
+    try {
+      await installPrompt.prompt();
+      const choice = await installPrompt.userChoice;
+      if (choice?.outcome === 'accepted') {
+        setInstallPrompt(null);
+        onToast?.('Installing My Wardrobe…');
+      }
+    } catch {
+      setApkNotice('Tap Chrome menu (⋮) → Install app / Add to Home screen.');
+    }
+  };
 
   const handleDownloadApk = async (e) => {
     e.preventDefault();
@@ -37,13 +62,12 @@ export function AuthPage({ onAuthSuccess, onToast }) {
       const data = await res.json().catch(() => ({ available: false }));
       if (!data?.available) {
         setApkStatus({ checked: true, available: false });
-        setApkNotice('APK is not uploaded yet. You can still tap Chrome menu (⋮) → Add to Home screen to install now.');
         return;
       }
       setApkStatus({ checked: true, available: true });
       window.location.href = '/download-apk';
     } catch {
-      setApkNotice('Could not reach the server to check the APK file.');
+      setApkNotice('Could not reach the server to download the APK.');
     }
   };
 
@@ -185,25 +209,49 @@ export function AuthPage({ onAuthSuccess, onToast }) {
             </button>
           </div>
 
-          {isMobileAndroid && (
+          {isMobileAndroid && (apkStatus.available || installPrompt) && (
             <div className="md:hidden mt-5 pt-5 border-t border-[#1b2e44]/12 max-w-[380px]">
-              <button
-                type="button"
-                onClick={handleDownloadApk}
-                className="btn-secondary w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-[14px]"
-              >
-                <Download size={16} />
-                {apkStatus.checked && !apkStatus.available ? 'APK not uploaded yet' : 'Download as App (APK)'}
-              </button>
+              {apkStatus.available ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleDownloadApk}
+                    className="btn-secondary w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-[14px]"
+                  >
+                    <Download size={16} />
+                    Download as App (APK)
+                  </button>
+                  <p className="mt-2 text-[12px] text-[#4f5d6d] text-center">
+                    Android only — allow &lsquo;Install from unknown sources&rsquo; if prompted.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleInstallPwa}
+                    className="btn-primary w-full min-h-[44px] inline-flex items-center justify-center gap-2 text-[14px]"
+                  >
+                    <Download size={16} />
+                    Install My Wardrobe App
+                  </button>
+                  <p className="mt-2 text-[12px] text-[#4f5d6d] text-center">
+                    Adds My Wardrobe to your home screen for full-screen access.
+                  </p>
+                </>
+              )}
               {apkNotice && (
                 <p className="mt-2 text-[12px] text-[#8f2d26] text-center" role="status">
                   {apkNotice}
                 </p>
               )}
-              <p className="mt-2 text-[12px] text-[#4f5d6d] text-center">
-                Android only — allow &lsquo;Install from unknown sources&rsquo; if prompted.
-              </p>
             </div>
+          )}
+
+          {isMobileAndroid && apkStatus.checked && !apkStatus.available && !installPrompt && (
+            <p className="md:hidden mt-4 text-[12px] text-[#4f5d6d] text-center max-w-[380px]">
+              To install on your phone: tap Chrome menu (⋮) → <strong>Install app</strong> or <strong>Add to Home screen</strong>.
+            </p>
           )}
         </section>
 
