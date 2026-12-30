@@ -3,6 +3,8 @@
 
 const cache = new Map();
 const CACHE_TTL_MS = 30 * 60 * 1000;
+const FALLBACK_CACHE_TTL_MS = 60 * 1000; // Never trap users on offline fallback for 30 min
+const WEATHER_HEADERS = { 'User-Agent': 'MyWardrobe/1.0 (https://my-wardrobe-o7mk.onrender.com)' };
 
 function wmoToDescription(code) {
   if (code === 0) return { label: 'clear', isWet: false };
@@ -118,19 +120,20 @@ export function buildWeatherEssentials(weather) {
   const isWet = Boolean(weather.isWet || precip >= 35 || morningRain || afternoonRain || eveningRain);
 
   if (isWet) {
+    const condLabel = String(weather.condition || 'rain').toLowerCase();
     const when = morningRain && eveningRain
-      ? 'all day (morning & 5–6 PM commute)'
+      ? 'Rain expected all day (morning & 5–6 PM commute).'
       : eveningRain
-        ? 'during the 5–6 PM commute'
+        ? 'Rain expected during the 5–6 PM commute.'
         : morningRain
-          ? 'this morning'
+          ? 'Rain expected this morning.'
           : afternoonRain
-            ? 'this afternoon'
-            : `${weather.condition || 'rain'}${precip >= 35 ? ` (${Math.round(precip)}%)` : ''}`;
+            ? 'Rain expected this afternoon.'
+            : `${condLabel.charAt(0).toUpperCase()}${condLabel.slice(1)} expected today${precip >= 35 ? ` (${Math.round(precip)}%)` : ''}.`;
     items.push({
       kind: 'umbrella',
       item: 'Carry an umbrella',
-      reason: `Rain expected ${when}.`,
+      reason: when,
     });
   }
 
@@ -188,11 +191,76 @@ export async function geocodeTown(town) {
   }
 }
 
+async function fetchWttrBackup(lat, lon, resolvedName) {
+  try {
+    const target = typeof lat === 'number' && typeof lon === 'number'
+      ? `${lat.toFixed(4)},${lon.toFixed(4)}`
+      : encodeURIComponent(resolvedName);
+    const url = `https://wttr.in/${target}?format=j1`;
+    const res = await fetch(url, { headers: WEATHER_HEADERS, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) {
+      console.warn(`[dayrack:weather] wttr.in HTTP ${res.status} for "${resolvedName}"`);
+      return null;
+    }
+    const data = await res.json();
+    const day = data?.weather?.[0];
+    const hourly = Array.isArray(day?.hourly) ? day.hourly : [];
+    if (!day || hourly.length === 0) return null;
+
+    const pickSlot = (targetTime, label, timeLabel) => {
+      const slot = hourly.find((h) => Number(h.time) === targetTime) || hourly[0];
+      const temp = Math.round(Number(slot?.tempC ?? day.mintempC ?? 24));
+      const rainChance = Math.round(Number(slot?.chanceofrain ?? 0));
+      const rawDesc = String(slot?.weatherDesc?.[0]?.value || 'mild').trim().toLowerCase();
+      const wet = rainChance >= 40 || /\b(rain|drizzle|shower|storm|thunder|snow)\b/.test(rawDesc);
+      return { label, time: timeLabel, temp, rainChance, condition: rawDesc, isWet: wet };
+    };
+
+    const morning = pickSlot(900, 'Morning', '8–9 AM');
+    const afternoon = pickSlot(1500, 'Afternoon', '2–3 PM');
+    const evening = pickSlot(1800, 'Evening', '5–6 PM');
+    const min = Math.round(Number(day.mintempC ?? Math.min(morning.temp, afternoon.temp, evening.temp)));
+    const max = Math.round(Number(day.maxtempC ?? Math.max(morning.temp, afternoon.temp, evening.temp)));
+    const maxRain = Math.max(...hourly.map((h) => Number(h.chanceofrain ?? 0)));
+    const wetDesc = hourly
+      .map((h) => String(h?.weatherDesc?.[0]?.value || '').trim().toLowerCase())
+      .find((d) => /\b(rain|drizzle|shower|storm|thunder|snow)\b/.test(d));
+    const desc = wetDesc || String(afternoon.condition || 'partly cloudy').trim().toLowerCase();
+    const isWet = Boolean(wetDesc) || maxRain >= 50 || morning.rainChance >= 40 || evening.rainChance >= 40;
+
+    const baseValue = {
+      town: resolvedName,
+      latitude: lat ?? null,
+      longitude: lon ?? null,
+      tempMin: min,
+      tempMax: max,
+      precipChance: Math.round(maxRain),
+      isWet,
+      condition: desc,
+      summary: `${min} to ${max}° and ${desc}.`,
+      live: true,
+      stale: false,
+      source: 'wttr.in',
+      fetchedAt: new Date().toISOString(),
+      day_splits: { morning, afternoon, evening },
+      hotAfternoon: afternoon.temp >= 30,
+      tempSwing: afternoon.temp - morning.temp >= 8,
+      morningRain: morning.rainChance >= 40,
+      eveningCommuteRain: evening.rainChance >= 40,
+    };
+    return { ...baseValue, essentials: buildWeatherEssentials(baseValue) };
+  } catch (err) {
+    console.warn(`[dayrack:weather] wttr.in backup failed for "${resolvedName}": ${err?.message || 'network error'}`);
+    return null;
+  }
+}
+
 export async function getForecastForProfile(profile) {
   const town = String(profile?.town || 'Bengaluru').trim();
   const cacheKey = `${town.toLowerCase()}:${profile?.latitude ?? ''}:${profile?.longitude ?? ''}`;
   const hit = cache.get(cacheKey);
-  if (hit && Date.now() - hit.ts < CACHE_TTL_MS) {
+  const ttl = hit?.value?.live ? CACHE_TTL_MS : FALLBACK_CACHE_TTL_MS;
+  if (hit && Date.now() - hit.ts < ttl) {
     return hit.value;
   }
 
@@ -212,7 +280,7 @@ export async function getForecastForProfile(profile) {
   if (typeof lat === 'number' && typeof lon === 'number') {
     try {
       const url = `https://api.open-meteo.com/v1/forecast?latitude=${encodeURIComponent(lat)}&longitude=${encodeURIComponent(lon)}&daily=weathercode,temperature_2m_max,temperature_2m_min,precipitation_probability_max&hourly=temperature_2m,precipitation_probability,weather_code&timezone=auto&forecast_days=1`;
-      const res = await fetch(url, { signal: AbortSignal.timeout(4500) });
+      const res = await fetch(url, { headers: WEATHER_HEADERS, signal: AbortSignal.timeout(8000) });
       if (res.ok) {
         const data = await res.json();
         const d = data?.daily;
@@ -259,6 +327,14 @@ export async function getForecastForProfile(profile) {
     }
   } else {
     console.warn(`[dayrack:weather] Geocoding returned no coordinates for "${town}"`);
+  }
+
+  // Backup live weather source when Open-Meteo rate-limits Render's shared cloud IP (HTTP 429) or times out
+  const backup = await fetchWttrBackup(lat, lon, resolvedName);
+  if (backup) {
+    console.log(`[dayrack:weather] wttr.in live ok for "${resolvedName}": ${backup.summary}`);
+    cache.set(cacheKey, { ts: Date.now(), value: backup });
+    return backup;
   }
 
   // Prefer stale cached live forecast over generic estimate when temporarily offline
