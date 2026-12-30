@@ -118,7 +118,14 @@ export function AuthPage({ onAuthSuccess, onToast }) {
       } else if (code === 'auth/too-many-requests') {
         setError('Too many OTP attempts. Please wait a few minutes and try again.');
       } else if (code === 'auth/operation-not-allowed') {
-        setError('Enable Phone sign-in in Firebase Console → Authentication → Sign-in method.');
+        const msg = String(err?.message || '');
+        if (/region/i.test(msg)) {
+          setError('SMS is not enabled for this country yet. Enable it in Firebase Console → Authentication → Settings → SMS region policy.');
+        } else {
+          setError(`Phone sign-in blocked by Firebase (${msg || code}). Check Phone sign-in & SMS region policy.`);
+        }
+      } else if (code === 'auth/billing-not-enabled') {
+        setError('Firebase real SMS requires enabling the Blaze plan (or use a test phone number in Firebase Console).');
       } else if (code === 'auth/captcha-check-failed' || code === 'auth/unauthorized-domain') {
         setError('Add your domain (my-wardrobe-o7mk.onrender.com) in Firebase Console → Authentication → Settings → Authorized domains.');
       } else {
