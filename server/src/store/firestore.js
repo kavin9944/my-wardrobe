@@ -11,6 +11,7 @@
 // required.
 import { initializeApp, getApps, cert } from 'firebase-admin/app';
 import { getFirestore, FieldValue } from 'firebase-admin/firestore';
+import { getAuth } from 'firebase-admin/auth';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -54,6 +55,11 @@ function firestoreDb() {
   }
   _db = getFirestore();
   return _db;
+}
+
+export async function verifyFirebaseIdToken(idToken) {
+  firestoreDb();
+  return getAuth().verifyIdToken(idToken);
 }
 
 function docRef(collection, id) {
@@ -108,13 +114,21 @@ export function makeFirestoreStore() {
       if (snap.empty) return null;
       return rowFromDoc(snap.docs[0]);
     },
-    async createUser({ id, email, password_hash, is_demo, created_at }) {
+    async getUserByPhone(phone) {
+      const snap = await collectionRef('users').where('phone', '==', phone).limit(1).get();
+      if (snap.empty) return null;
+      return rowFromDoc(snap.docs[0]);
+    },
+    async createUser({ id, email, phone = null, password_hash, is_demo, created_at }) {
       await docRef('users', id).set({
-        id, email, password_hash, is_demo: is_demo ? 1 : 0, created_at,
+        id, email, phone, password_hash, is_demo: is_demo ? 1 : 0, created_at,
       });
     },
     async getUserById(id) {
       return rowFromDoc(await docRef('users', id).get());
+    },
+    async linkUserPhone(id, phone) {
+      await docRef('users', id).update({ phone });
     },
     async updateUserPassword(id, password_hash) {
       await docRef('users', id).update({ password_hash });

@@ -10,9 +10,12 @@ export function makeSqliteStore() {
 
     // ----- users -----
     getUserByEmail: (email) => db().prepare('SELECT * FROM users WHERE email = ?').get(email),
-    createUser: ({ id, email, password_hash, is_demo, created_at }) =>
-      db().prepare('INSERT INTO users (id, email, password_hash, is_demo, created_at) VALUES (?, ?, ?, ?, ?)').run(id, email, password_hash, is_demo ? 1 : 0, created_at),
+    getUserByPhone: (phone) => db().prepare('SELECT * FROM users WHERE phone = ?').get(phone),
+    createUser: ({ id, email, phone = null, password_hash, is_demo, created_at }) =>
+      db().prepare('INSERT INTO users (id, email, phone, password_hash, is_demo, created_at) VALUES (?, ?, ?, ?, ?, ?)').run(id, email, phone, password_hash, is_demo ? 1 : 0, created_at),
     getUserById: (id) => db().prepare('SELECT * FROM users WHERE id = ?').get(id),
+    linkUserPhone: (id, phone) =>
+      db().prepare('UPDATE users SET phone = ? WHERE id = ?').run(phone, id),
     updateUserPassword: (id, password_hash) =>
       db().prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(password_hash, id),
 

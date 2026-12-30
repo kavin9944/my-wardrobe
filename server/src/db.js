@@ -218,6 +218,11 @@ export function initSchema(db) {
   if (!profileCols.has('photo_public_id')) {
     db.exec('ALTER TABLE profiles ADD COLUMN photo_public_id TEXT;');
   }
+  const userCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+  if (!userCols.has('phone')) {
+    db.exec('ALTER TABLE users ADD COLUMN phone TEXT;');
+    db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone ON users(phone) WHERE phone IS NOT NULL;');
+  }
 }
 
 export function safeJsonParse(str, fallback) {
