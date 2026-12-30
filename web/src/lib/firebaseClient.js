@@ -1,5 +1,13 @@
 import { initializeApp, getApps } from 'firebase/app';
-import { getAuth, RecaptchaVerifier, signInWithPhoneNumber } from 'firebase/auth';
+import {
+  getAuth,
+  GoogleAuthProvider,
+  RecaptchaVerifier,
+  getRedirectResult,
+  signInWithPhoneNumber,
+  signInWithPopup,
+  signInWithRedirect,
+} from 'firebase/auth';
 
 let _auth = null;
 
@@ -15,6 +23,30 @@ export function getFirebaseAuth(webConfig) {
       });
   _auth = getAuth(app);
   return _auth;
+}
+
+export async function signInWithGoogle(webConfig) {
+  const auth = getFirebaseAuth(webConfig);
+  const provider = new GoogleAuthProvider();
+  provider.setCustomParameters({ prompt: 'select_account' });
+  try {
+    const result = await signInWithPopup(auth, provider);
+    const idToken = await result.user.getIdToken();
+    return { idToken, redirected: false };
+  } catch (err) {
+    if (err?.code === 'auth/popup-blocked' || err?.code === 'auth/operation-not-supported-in-this-environment') {
+      await signInWithRedirect(auth, provider);
+      return { idToken: null, redirected: true };
+    }
+    throw err;
+  }
+}
+
+export async function checkGoogleRedirectResult(webConfig) {
+  const auth = getFirebaseAuth(webConfig);
+  const result = await getRedirectResult(auth);
+  if (!result?.user) return null;
+  return result.user.getIdToken();
 }
 
 export function createRecaptcha(auth, containerId) {

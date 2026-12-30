@@ -25,6 +25,7 @@ export const api = {
   // Auth
   me: () => request('/auth/me'),
   firebaseConfig: () => request('/auth/firebase-config'),
+  googleLogin: (body) => request('/auth/google-login', { method: 'POST', body }),
   phoneLogin: (body) => request('/auth/phone-login', { method: 'POST', body }),
   demo: () => request('/auth/demo', { method: 'POST' }),
   logout: () => request('/auth/logout', { method: 'POST' }),
